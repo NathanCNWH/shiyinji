@@ -1,0 +1,17 @@
+*
+!requirements.txt
+!THIRD_PARTY_NOTICES.md
+!app/
+!app/**
+app/**/__pycache__/
+*.pyc
+**/*.apk
+**/*.dpapi
+**/*.key
+**/*.p12
+**/*.env
+**/*.pass
+**/*.wav
+**/*.onnx
+**/models.json
+**/*.sqlite*

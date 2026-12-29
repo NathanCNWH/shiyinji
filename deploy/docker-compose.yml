@@ -1,0 +1,26 @@
+services:
+  diary:
+    image: shiyinji:0.7.0
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "${DIARY_BIND:-127.0.0.1}:18776:8000"
+    environment:
+      TZ: Asia/Shanghai
+      DATA_DIR: /data
+      DIARY_LOCAL_ASR_ROOT: /opt/asr
+      DIARY_APK: /updates/family-voice-diary.apk
+    volumes:
+      - ./data:/data
+      - ./updates:/updates:ro
+      - ../private/local-asr/qwen/models:/opt/asr/qwen/models:ro
+      - ../private/local-asr/speakers:/opt/asr/speakers:ro
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"

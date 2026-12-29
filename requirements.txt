@@ -1,0 +1,8 @@
+fastapi==0.170.1
+uvicorn==0.58.0
+httpx==0.29.0
+python-multipart==0.0.37
+webrtcvad-wheels==2.0.14.post1
+tzdata==2026.6
+PyMySQL[rsa]==1.2.4
+psycopg[binary]==3.2.13

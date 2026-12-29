@@ -1,0 +1,130 @@
+package cn.family.voicediary;
+
+import android.media.AudioFormat;
+import android.media.AudioRecord;
+import android.media.AudioRecordingConfiguration;
+import android.media.MediaRecorder;
+import android.os.Build;
+import android.os.SystemClock;
+
+import java.io.File;
+import java.io.IOException;
+
+/** One explicitly started microphone session. All callbacks run on its worker thread. */
+public final class AudioEngine {
+    public interface Listener {
+        void onClip(File wav, long startedMs, String actualMode);
+        void onLevel(int percent, boolean writing);
+        void onMode(String actualMode);
+    }
+
+    private static final int RATE = PcmRecorder.RATE;
+    private static final int MONO = AudioFormat.CHANNEL_IN_MONO;
+    private static final int PCM16 = AudioFormat.ENCODING_PCM_16BIT;
+    private static final int MIC = MediaRecorder.AudioSource.MIC;
+    private final File dir;
+    private final Listener callback;
+    private volatile boolean cancelled;
+    private volatile long stopAt = Long.MAX_VALUE;
+
+    public AudioEngine(File dir, Listener callback) {
+        this.dir = dir;
+        this.callback = callback;
+    }
+
+    /** Never block the UI on a device read or mutate the recorder from another thread. */
+    public synchronized void stop(boolean cancel) {
+        if (cancel) cancelled = true;
+        if (stopAt == Long.MAX_VALUE) stopAt = SystemClock.elapsedRealtime();
+    }
+
+    private static AudioRecord open() throws IOException {
+        int min = AudioRecord.getMinBufferSize(RATE, MONO, PCM16);
+        if (min <= 0) throw new IOException("设备不支持 16 kHz 单声道录音");
+        AudioRecord record = null;
+        boolean ok = false;
+        try {
+            record = new AudioRecord(MIC, RATE, MONO, PCM16, Math.max(min * 2, RATE * 2));
+            if (record.getState() != AudioRecord.STATE_INITIALIZED) {
+                throw new IOException("麦克风初始化失败");
+            }
+            record.startRecording();
+            if (record.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
+                throw new IOException("麦克风未启动，请检查权限或其他录音应用");
+            }
+            ok = true;
+            return record;
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            throw new IOException("当前设备无法启动所选录音模式", e);
+        } finally {
+            if (!ok && record != null) record.release();
+        }
+    }
+
+    public void run() throws Exception {
+        if (stopAt != Long.MAX_VALUE) return;
+        AudioRecord record = open();
+        PcmRecorder clips = null;
+        boolean failedWrite = false;
+        try {
+            final long epoch = System.currentTimeMillis();
+            final long startTick = SystemClock.elapsedRealtime();
+            final String mode = "MIC";
+            clips = new PcmRecorder(dir, true, epoch,
+                    (file, time) -> callback.onClip(file, time, mode));
+            callback.onMode(mode);
+            short[] block = new short[RATE / 4];
+            long lastData = startTick, nextLevel = startTick, nextCheck = startTick + 1000;
+            long samplesRead = 0;
+            while (!cancelled) {
+                // A nonblocking batch read bounds stop latency even after a driver disconnect.
+                int count = record.read(block, 0, block.length, AudioRecord.READ_NON_BLOCKING);
+                long tick = SystemClock.elapsedRealtime();
+                long stopped = stopAt;
+                if (cancelled) break;
+                if (count < 0 || record.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
+                    if (stopped != Long.MAX_VALUE) break;
+                    throw new IOException("麦克风连接中断，请检查设备后重试");
+                }
+                if (stopped != Long.MAX_VALUE) {
+                    long remaining = (stopped - startTick) * (RATE / 1000) - samplesRead;
+                    if (remaining <= 0) break;
+                    count = (int) Math.min(count, remaining);
+                }
+                if (count > 0) {
+                    lastData = tick;
+                    samplesRead += count;
+                    failedWrite = true;
+                    clips.append(block, count);
+                    failedWrite = false;
+                }
+                if (stopped != Long.MAX_VALUE && count < block.length) break;
+                if (tick - lastData >= 5000) {
+                    throw new IOException("麦克风连续 5 秒没有返回数据，请重新启动录音");
+                }
+                if (tick >= nextCheck && Build.VERSION.SDK_INT >= 29) {
+                    AudioRecordingConfiguration cfg = record.getActiveRecordingConfiguration();
+                    if (cfg != null && cfg.isClientSilenced()) {
+                        throw new IOException("系统已静音麦克风，请检查隐私开关和其他录音应用");
+                    }
+                    nextCheck = tick + 2000;
+                }
+                if (tick >= nextLevel) {
+                    callback.onLevel(clips.level(), clips.writing());
+                    nextLevel = tick + 500;
+                }
+                // The platform buffer holds at least a second. Drain backlogs without sleeping.
+                if (count < block.length) Thread.sleep(125);
+            }
+        } finally {
+            try {
+                record.release();
+            } finally {
+                // Preserve the current conversation on stop or interruption.
+                if (clips != null) {
+                    clips.finish(cancelled || failedWrite);
+                }
+            }
+        }
+    }
+}

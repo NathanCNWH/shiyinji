@@ -1,0 +1,386 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>拾音记 · 家庭声音档案</title>
+    <link rel="stylesheet" href="/static/diary.css" />
+    <script src="/static/diary.js" defer></script>
+    <script src="/static/recorders.js" defer></script>
+    <script src="/static/transcripts.js" defer></script>
+    <script src="/static/sentences.js" defer></script>
+    <script src="/static/members.js" defer></script>
+    <script src="/static/removals.js" defer></script>
+  </head>
+  <body>
+    <svg width="0" height="0" class="defs" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <symbol id="wave" viewBox="0 0 38 38">
+          <rect width="38" height="38" rx="13" fill="#246453" />
+          <path
+            d="M8 17v5m5-11v16m6-20v24m6-18v12m5-9v5"
+            stroke="#ffedc3"
+            stroke-width="2.6"
+            fill="none"
+            stroke-linecap="round"
+          />
+        </symbol>
+        <symbol id="gear" viewBox="0 0 24 24">
+          <path
+            d="M4 7h6m5 0h5M4 17h3m5 0h8M15 7a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0M12 17a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0"
+          />
+        </symbol>
+        <symbol id="phone" viewBox="0 0 24 24">
+          <rect x="5" y="2" width="14" height="20" rx="3" />
+          <path d="M10 18h4M10 5h4" />
+        </symbol>
+        <symbol id="cloud" viewBox="0 0 24 24">
+          <path d="M6.5 18H6a4.5 4.5 0 0 1-.3-9 6.5 6.5 0 0 1 12.6-.6A5 5 0 0 1 18 18h-.5M12 21V11m-4 4 4-4 4 4" />
+        </symbol>
+        <symbol id="pencil" viewBox="0 0 24 24">
+          <path d="m15 5 4 4M4 20l1-5L16.6 3.4a2 2 0 0 1 2.8 0l1.2 1.2a2 2 0 0 1 0 2.8L9 19z" />
+        </symbol>
+        <symbol id="people" viewBox="0 0 24 24">
+          <circle cx="9" cy="7" r="3.5" />
+          <path d="M2 20v-1a7 6 0 0 1 14 0v1M16 4a3.5 3.5 0 0 1 0 7m2 3q4 1 4 6" />
+        </symbol>
+        <symbol id="play" viewBox="0 0 24 24">
+          <path d="m7 4 13 8-13 8z" fill="currentColor" />
+        </symbol>
+        <symbol id="trash" viewBox="0 0 24 24">
+          <path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15m-9 4v7m4-7v7" />
+        </symbol>
+        <symbol id="add" viewBox="0 0 24 24"><path d="M4 12h16M12 4v16" /></symbol>
+        <symbol id="back" viewBox="0 0 24 24"><path d="m15 5-7 7 7 7" /></symbol>
+        <symbol id="star" viewBox="0 0 24 24">
+          <path d="m12 3 3 6 6.5 1-4.8 4.6 1.2 6.5-5.9-3.2-5.9 3.2 1.2-6.5L2.5 10 9 9Z" />
+        </symbol>
+      </defs>
+    </svg>
+    <main id="login" hidden>
+      <form id="login-form" class="paper">
+        <div class="brand">
+          <svg><use href="#wave" /></svg>拾音记
+        </div>
+        <h1>欢迎回家</h1>
+        <p>输入家庭访问码，查看这一家的声音档案。</p>
+        <label
+          >家庭访问码<input
+            id="access"
+            type="password"
+            required
+            autocomplete="current-password"
+            placeholder="请输入访问码"
+        /></label>
+        <p id="login-error" class="warn" role="alert"></p>
+        <button class="primary full">打开日记</button>
+        <details>
+          <summary>在哪里找访问码？</summary>
+          <p>首次启动后，在项目的 data 目录内打开 access-key.txt。访问码仅限家人使用，请妥善保存。</p>
+        </details>
+      </form>
+    </main>
+    <div id="workspace" hidden>
+      <header>
+        <div class="wrap bar">
+          <div class="brand">
+            <svg><use href="#wave" /></svg>拾音记
+          </div>
+          <div class="actions">
+            <button id="members" class="plain" aria-label="家庭成员" title="家庭成员" hidden>
+              <svg class="icon"><use href="#people" /></svg><span>家庭成员</span>
+            </button>
+            <button id="phones" class="plain" aria-label="手机录音">
+              <svg class="icon"><use href="#phone" /></svg><span>手机<span>录音</span></span>
+            </button>
+            <button id="settings" class="plain" aria-label="设置">
+              <svg class="icon"><use href="#gear" /></svg><span>设置</span>
+            </button>
+            <button data-import class="primary">
+              <svg class="icon"><use href="#add" /></svg>导入录音
+            </button>
+          </div>
+        </div>
+      </header>
+      <main class="wrap">
+        <div class="daybar">
+          <div>
+            <div class="eyebrow" id="year"></div>
+            <h1 id="date-title"></h1>
+          </div>
+          <div class="nav">
+            <button class="plain" id="prev" aria-label="上一天">
+              <svg class="icon"><use href="#back" /></svg>
+            </button>
+            <input id="day" type="date" aria-label="日记日期" />
+            <button class="plain" id="next" aria-label="下一天">
+              <svg class="icon flip"><use href="#back" /></svg></button
+            ><button class="today" id="today">今天</button>
+            <button class="plain" id="reload-day" aria-label="刷新日记" title="刷新日记">
+              <svg class="icon" viewBox="0 0 24 24"><path d="M20 5v6h-6M20 11a8 8 0 1 0-2.2 6.5" /></svg>
+            </button>
+          </div>
+        </div>
+        <div id="history"></div>
+        <div class="summary" id="stats"></div>
+        <nav id="tabs">
+          <button class="tab selected" data-tab="clips">录音与文字</button
+          ><button class="tab" data-tab="cards">每日高光</button
+          ><button class="tab" data-tab="stars">当天收藏</button>
+          <button id="removed-tab" class="tab" data-tab="removed" hidden>
+            已移除<small id="removed-count" hidden></small>
+          </button>
+        </nav>
+        <section id="stage" aria-live="polite"></section>
+        <footer><span id="connection"></span><span id="recap-time">每日 07:00 整理前一天 · 北京时间</span></footer>
+      </main>
+      <div id="player" hidden>
+        <div class="wrap playbar">
+          <div><strong id="now"></strong><small id="now-sub"></small></div>
+          <audio controls preload="none" id="audio"></audio
+          ><button id="stop" aria-label="关闭播放器" class="plain close">×</button>
+        </div>
+      </div>
+    </div>
+    <dialog id="upload">
+      <form id="upload-form">
+        <div class="bar">
+          <h2>导入录音</h2>
+          <button type="button" class="close plain" data-close aria-label="关闭">×</button>
+        </div>
+        <label class="drop"
+          ><strong id="filename">选择一段家庭录音</strong
+          ><small>WAV、M4A、MP3、FLAC 等，最长 24 小时，最大 1 GB</small>
+          <input id="file" type="file" required accept="audio/*,.m4a,.aac,.amr,.webm,.ogg"
+        /></label>
+        <label>录音开始时间 · 北京时间<input id="started" type="datetime-local" step="1" required /></label>
+        <p id="consent"></p>
+        <button class="primary full" id="send">导入并处理</button>
+      </form>
+    </dialog>
+    <dialog id="config">
+      <form id="config-form">
+        <div class="bar">
+          <h2>设置</h2>
+          <button type="button" class="plain close" data-close aria-label="关闭">×</button>
+        </div>
+        <button type="button" id="settings-members" hidden>
+          <svg class="icon"><use href="#people" /></svg>家庭成员<span>声音样本与自动匹配 ›</span>
+        </button>
+        <div id="fields"></div>
+        <p>密钥保存在本机服务的数据目录。留空保留原密钥，更换地址时请重新输入密钥。</p>
+        <div class="bar">
+          <button type="button" id="logout" class="plain">退出登录</button
+          ><button class="primary">保存设置</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="recorders" aria-labelledby="phones-title">
+      <div class="bar">
+        <h2 id="phones-title">手机录音</h2>
+        <button class="close plain" data-close aria-label="关闭">×</button>
+      </div>
+      <p>在安卓手机上打开日记，安装录音应用。确保手机能通过当前地址访问这台服务器。</p>
+      <div class="setup-line">
+        <a id="download-apk" class="download" href="/download/android" download>下载安卓应用</a>
+        <button class="primary" id="new-pair">生成配对码</button>
+      </div>
+      <small id="apk-note" class="warn" hidden>服务器还没有安卓安装包，请联系管理员。</small>
+      <section id="pair-info" hidden>
+        <label for="pair-address">将地址和配对码一起粘贴到录音应用</label>
+        <div class="setup-line">
+          <input id="pair-address" readonly autocomplete="off" aria-label="配对地址和配对码" /><button
+            id="copy-pair"
+          >
+            复制
+          </button>
+        </div>
+        <small id="pair-help" role="status"></small>
+      </section>
+      <div class="bar subheading">
+        <h3>已配对的手机</h3>
+        <button id="reload-phones" class="plain">刷新</button>
+      </div>
+      <small id="phone-error" role="alert" class="warn"></small>
+      <div id="phone-list"></div>
+      <p class="footnote" id="phone-disclosure"></p>
+    </dialog>
+    <dialog id="refine-panel" aria-labelledby="refine-title">
+      <div class="bar">
+        <h2 id="refine-title">用千问 3.1 重新转写</h2>
+        <button class="close plain" data-close aria-label="关闭">×</button>
+      </div>
+      <section class="preview">
+        <strong id="refine-name"></strong>
+        <small id="refine-range"></small>
+        <audio controls id="refine-audio" preload="none" aria-label="试听即将发送的音频"></audio>
+      </section>
+      <p id="refine-info"></p>
+      <p id="refine-warning" class="warn" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button class="plain" data-close>取消</button>
+        <button id="confirm-refine" class="primary"></button>
+      </div>
+    </dialog>
+    <dialog id="speaker-panel" aria-labelledby="speaker-title">
+      <form id="speaker-form">
+        <div class="bar">
+          <h2 id="speaker-title">更正讲话人</h2>
+          <button type="button" class="plain close" data-close aria-label="关闭">×</button>
+        </div>
+        <div class="preview">
+          <div id="speaker-quote"></div>
+          <button type="button" id="speaker-listen"></button>
+          <audio id="speaker-audio" preload="none"></audio>
+        </div>
+        <label for="speaker-name">这句话是谁说的？</label>
+        <div id="speaker-options"></div>
+        <input id="speaker-name" maxlength="16" required autocomplete="off" placeholder="选择讲话人，或输入称呼" />
+        <p>保存更正只改这一句，不会登记声音样本。</p>
+        <button id="speaker-register" type="button" hidden>
+          <svg class="icon"><use href="#people" /></svg>登记为声音样本
+        </button>
+        <div class="dialog-actions">
+          <button type="button" id="undo-speaker" class="plain" hidden>恢复自动判断</button>
+          <button type="submit" id="save-speaker" class="primary">保存更正</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="line-panel" aria-labelledby="line-title">
+      <div class="bar">
+        <h2 id="line-title">编辑这句话</h2>
+        <button id="close-line" class="plain close" aria-label="关闭">×</button>
+      </div>
+      <div class="preview">
+        <div class="bar">
+          <button class="person" id="line-speaker"></button>
+          <small id="line-duration"></small>
+        </div>
+        <small id="line-range"></small>
+        <audio id="line-audio" controls preload="none" aria-label="只试听这一句"></audio>
+      </div>
+      <div class="bar line-field">
+        <label for="line-text">正文</label>
+        <small id="line-edits" role="status"></small>
+      </div>
+      <textarea id="line-text" rows="3" maxlength="2000" aria-describedby="line-edits"></textarea>
+      <div id="line-conflict" class="warning-box" role="alert" hidden>
+        <strong>这句话已有新版本</strong>
+        <p id="line-latest"></p>
+        <button id="reload-line">载入最新正文</button>
+      </div>
+      <div class="draft-pair">
+        <section>
+          <div class="bar">
+            <h3>转写初稿</h3>
+            <button id="use-initial" class="plain">使用初稿</button>
+          </div>
+          <div id="line-initial"></div>
+        </section>
+        <section id="candidate" hidden>
+          <div class="bar">
+            <h3>千问 3.1 候选</h3>
+            <button id="use-candidate">采用候选</button>
+          </div>
+          <div id="line-result"></div>
+        </section>
+      </div>
+      <div class="line-buttons">
+        <button id="request-line"></button>
+        <button id="register-sample">
+          <svg class="icon"><use href="#people" /></svg>登记声音样本
+        </button>
+      </div>
+      <small id="line-status" role="status"></small>
+      <div class="dialog-actions editor-footer">
+        <button id="delete-line" class="delete-item" hidden>
+          <svg class="icon"><use href="#trash" /></svg>删除这句
+        </button>
+        <button id="cancel-line" class="plain">取消</button>
+        <button id="save-line" class="primary">保存正文</button>
+      </div>
+    </dialog>
+    <dialog id="confirm-line" aria-labelledby="confirm-line-title">
+      <div class="bar">
+        <h2 id="confirm-line-title">仅复转这一句</h2>
+        <button class="close plain" data-close aria-label="关闭">×</button>
+      </div>
+      <div class="preview">
+        <strong id="confirm-length"></strong>
+        <small id="confirm-range"></small>
+        <div id="confirm-quote"></div>
+        <audio id="confirm-audio" controls preload="none" aria-label="试听将要上传的这一句"></audio>
+      </div>
+      <p>
+        仅将上面这一句的降噪音频发送给阿里云百炼，千问 3.1 按用量计费。结果只作候选，经你采用并保存后才更新正文。
+      </p>
+      <p class="warn" id="confirm-retry" hidden>上一次调用可能已计费。请先核对用量，确认后将重新发送。</p>
+      <div class="dialog-actions">
+        <button class="plain" data-close>取消</button>
+        <button class="primary" id="submit-line">确认只发送本句</button>
+      </div>
+    </dialog>
+    <dialog id="family-panel" aria-labelledby="family-title">
+      <div class="bar">
+        <h2 id="family-title">家庭成员</h2>
+        <button class="close plain" data-close aria-label="关闭">×</button>
+      </div>
+      <small id="family-info"></small>
+      <div class="preview" id="enroll-preview" hidden>
+        <strong id="enroll-range"></strong>
+        <div id="enroll-quote"></div>
+        <audio controls preload="none" id="enroll-audio" aria-label="试听本句样本"></audio>
+      </div>
+      <div id="family-message" role="status" class="warn"></div>
+      <form id="family-new">
+        <label for="member-name">新增家庭成员</label>
+        <div class="name-row">
+          <input required id="member-name" maxlength="16" placeholder="成员称呼，如奶奶" autocomplete="off" />
+          <button type="submit">新增</button>
+        </div>
+      </form>
+      <div id="family-list"></div>
+      <form id="enroll-form" hidden>
+        <label for="member-select">这句话是谁说的？</label>
+        <select required id="member-select"></select>
+        <label class="consent-check">
+          <input type="checkbox" required id="member-consent" />
+          <span>我确认本句只有该成员清晰发言，已征得本人同意，在本机保存声音特征并用于后续录音匹配。</span>
+        </label>
+        <small>样本仅用于本机匹配。至少需要两句不同的有效样本，建议从不同录音中挑选 3–5 句。</small>
+        <div class="dialog-actions">
+          <button class="plain" type="button" data-close>取消</button>
+          <button class="primary" id="submit-sample" type="submit" disabled>确认加入样本</button>
+        </div>
+      </form>
+      <small id="family-help"
+        >在「录音与文字」里，找到清晰的单人发言，点讲话人再选「登记为声音样本」。每位成员至少需要两句不同的有效样本，建议从不同录音中挑选
+        3–5 句。</small
+      >
+    </dialog>
+    <dialog id="remove-panel" aria-labelledby="remove-title" aria-describedby="remove-scope remove-note">
+      <div class="bar">
+        <h2 id="remove-title"></h2>
+        <button class="close plain" data-close aria-label="关闭">×</button>
+      </div>
+      <div class="preview">
+        <strong id="remove-item"></strong>
+        <small id="remove-range"></small>
+      </div>
+      <p id="remove-scope"></p>
+      <p id="remove-note">
+        录音文件、已有高光、收藏、声音样本和已保存的编辑都会保留。以后整理高光时将跳过已移除的内容，可在当天的「已移除」中恢复。
+      </p>
+      <p id="remove-unsaved" class="warning-box" hidden>确认删除会放弃这句话尚未保存的修改。</p>
+      <p id="remove-error" class="warn" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button class="plain" data-close>取消</button>
+        <button id="confirm-remove"></button>
+      </div>
+    </dialog>
+    <div id="remove-undo" hidden>
+      <span id="undo-note" role="status"></span><button id="undo-remove">撤销</button>
+    </div>
+    <div id="toast" role="status" hidden></div>
+  </body>
+</html>

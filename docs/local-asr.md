@@ -1,0 +1,59 @@
+# 本地千问初转
+
+初转使用 Qwen3-ASR 0.6B 的 CPU INT8 版本。主服务负责定位真实语音区间，独立 Python 子进程负责转写。初转过程中不调用外部服务。模型缺失、进程错误或超时会报告失败，恢复后可以手动重试。使用已配置的外部文字服务整理高光、手动调用云端复转属于另外两条流程。
+
+## 本机目录
+
+默认模型根目录是项目内的 "private/local-asr"。也可在主服务启动前设置 "DIARY_LOCAL_ASR_ROOT"，值为包含 qwen 子目录的本机绝对路径。模型文件和独立解释器不包含在源码内。
+
+~~~text
+private/local-asr/
+  speakers/campplus.onnx
+  qwen/
+    .venv/Scripts/python.exe
+    cache/
+    tmp/
+    models/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/
+      conv_frontend.onnx
+      encoder.int8.onnx
+      decoder.int8.onnx
+      tokenizer/
+        vocab.json
+        merges.txt
+        tokenizer_config.json
+~~~
+
+本机验证使用 Windows x64、Python 3.12、numpy 2.6.0、sherpa-onnx 2.0.4、sherpa-onnx-core 2.0.4。用独立虚拟环境安装这些依赖，保留主服务现有的 webrtcvad-wheels。模型包来自 [sherpa-onnx 官方发布页](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models)，文件名为上述模型目录名加 ".tar.bz2"，核对来源与摘要后再解包。运行时不会下载模型，也不依赖私有目录内的测试脚本。
+
+## 运行与排查
+
+- 在项目根目录使用主服务的解释器运行下方命令。第一行只检查解释器与模型文件是否存在且非空。第二行运行不依赖真实模型的离线测试。
+- 实际推理需再用一条获准的、非敏感的短录音确认。切换模型目录后重启服务。若进程启动失败，优先检查独立解释器能否导入 numpy 和 sherpa_onnx、模型目录和可用内存。
+
+~~~powershell
+.\.venv\Scripts\python.exe -B -c "from app import local_asr; print(local_asr.available())"
+.\.venv\Scripts\python.exe -B -m pytest -q tests/test_local_asr.py
+~~~
+
+主服务只接受前置流程生成的 16 kHz 单声道 16 位 PCM WAV，每个片段最长 5 分钟。按 20 毫秒帧做语音检测，遇到明显停顿就分开。持续说话时在 12 到 18 秒之间寻找较安静的切点。时间戳表示可回放窗口，包含少量上下文，末尾按实际采样数截断。特别轻的声音、极短的回答或多人重叠仍可能漏识别。讲话人由后续模块判断。
+
+单个服务进程串行复用一个推理子进程，最多使用 4 个模型线程。仅将窗口内的 PCM 通过匿名管道发给子进程，文字结果沿返回管道交给主服务。子进程不接收业务密钥和录音文件名。单个窗口超时为 120 秒，闲置约 3 分钟自动释放模型，服务停止时可调用 local_asr.shutdown()。
+
+## 讲话人匹配
+
+使用同一套独立解释器和 [sherpa-onnx 说话人识别模型](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models) 中的 3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx。保存为 speakers/campplus.onnx。此版本 SHA-256 为 e6af4d4c444f3dab01d991bb9b7d5af98eb979e329f6c8880a19d5553561ed25。模型文件在本地使用，不要求额外账号。
+
+程序依据清晰人声特征在单次会话内分组，编号本身不代表身份。0.5.0 以上可自愿登记样本，启用[新录音的跨日成员匹配](usage.md)。为避免跨段误合并，约一秒以内的短答通常需要人工确认。讲话人模型不可用时初转和高光仍能运行。恢复模型后可在录音页发起重新匹配。备份 SQLite 时应将声纹特征和转写视为私人数据。
+
+## Linux 与容器
+
+在日期对应的发布页下载 Qwen3-ASR 0.6B INT8 归档，按上面的结构解压。使用 Linux 本机部署时，独立解释器的路径是 `private/local-asr/qwen/.venv/bin/python`。可在项目根目录执行以下命令准备推理环境。
+
+```bash
+python3.12 -m venv private/local-asr/qwen/.venv
+private/local-asr/qwen/.venv/bin/python -m pip install numpy==2.6.0 sherpa-onnx==2.0.4 sherpa-onnx-core==2.0.4
+```
+
+使用仓库提供的 Dockerfile 时，镜像构建会创建独立解释器并安装上面的依赖。Compose 只挂载 `private/local-asr/qwen/models` 和 `private/local-asr/speakers` 两个权重目录，不要把宿主机虚拟环境挂到容器内。构建依赖和下载模型需要联网。模型就绪后本地转写可离线使用。
+
+使用其他设备部署前，按模型作者的要求确认硬件、许可证和用途。没有权重时 Web 界面和配对服务仍可启动，本地转写会等待。
