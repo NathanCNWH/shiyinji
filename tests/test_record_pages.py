@@ -304,6 +304,22 @@ def test_timeline_roles_marks_hidden_search_and_cross_day(web):
     assert not get(starred=True)["lines"]
 
 
+def test_permanent_artifact_is_not_exposed_as_a_restorable_hidden_line(web):
+    fill(web, 2, 2)
+    with web.app.state.store.db() as db:
+        db.execute("UPDATE lines SET text='<asr_text>' WHERE id=1")
+        db.execute("INSERT INTO line_deletions VALUES(2,?)",(BASE//1000,))
+    report=retention.remove_artifacts(web.app.state.store)
+    assert report["hide_lines"]==1 and not report["trash_clips"]
+    for path in ("/api/hidden", PHONE+"/hidden", "/api/day"):
+        result=web.get(path,params={"day":DAY}).json()
+        assert [x["id"] for x in result["hidden"]]==[2]
+    assert web.get("/api/hidden",params={"day":DAY}).json()["total"]==1
+    assert web.post(PHONE+"/line/1/restore",json={"confirm":True}).status_code==410
+    assert web.post(PHONE+"/line/2/restore",json={"confirm":True}).status_code==200
+    assert web.get("/api/timeline",params={"day":DAY}).json()["total"]==3
+
+
 def test_timeline_dialogue_and_dismissal_keep_the_original_and_favorite(web):
     fill(web,2,4)
     clip=f"{0:024x}-0"

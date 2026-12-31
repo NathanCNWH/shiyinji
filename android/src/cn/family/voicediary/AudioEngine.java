@@ -27,20 +27,29 @@ public final class AudioEngine {
     private final File dir;
     private final Listener callback;
     private volatile boolean cancelled;
-    private volatile long stopAt = Long.MAX_VALUE;
+    private final PauseSchedule.Cutoff cutoff;
+    private final long clockOrigin = System.currentTimeMillis() - SystemClock.elapsedRealtime();
 
-    public AudioEngine(File dir, Listener callback) {
+    AudioEngine(File dir, Listener callback, long deadline) {
         this.dir = dir;
         this.callback = callback;
+        cutoff = new PauseSchedule.Cutoff(deadline);
+    }
+
+    void schedule(long now, long deadline) { cutoff.update(now,deadline); }
+
+    private boolean mustDiscard(long tick) {
+        return cutoff.paused(tick) || PauseSchedule.Cutoff.clockShifted(
+                clockOrigin, System.currentTimeMillis(), tick);
     }
 
     /** Never block the UI on a device read or mutate the recorder from another thread. */
     public synchronized void stop(boolean cancel) {
         if (cancel) cancelled = true;
-        if (stopAt == Long.MAX_VALUE) stopAt = SystemClock.elapsedRealtime();
+        cutoff.stop(SystemClock.elapsedRealtime());
     }
 
-    private static AudioRecord open() throws IOException {
+    private AudioRecord open() throws IOException {
         int min = AudioRecord.getMinBufferSize(RATE, MONO, PCM16);
         if (min <= 0) throw new IOException("设备不支持 16 kHz 单声道录音");
         AudioRecord record = null;
@@ -50,6 +59,8 @@ public final class AudioEngine {
             if (record.getState() != AudioRecord.STATE_INITIALIZED) {
                 throw new IOException("麦克风初始化失败");
             }
+            long tick = SystemClock.elapsedRealtime();
+            if (tick >= cutoff.deadline() || mustDiscard(tick)) return null;
             record.startRecording();
             if (record.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
                 throw new IOException("麦克风未启动，请检查权限或其他录音应用");
@@ -64,13 +75,15 @@ public final class AudioEngine {
     }
 
     public void run() throws Exception {
-        if (stopAt != Long.MAX_VALUE) return;
+        if (SystemClock.elapsedRealtime() >= cutoff.deadline()) return;
         AudioRecord record = open();
+        if (record == null) return;
         PcmRecorder clips = null;
         boolean failedWrite = false;
         try {
             final long epoch = System.currentTimeMillis();
             final long startTick = SystemClock.elapsedRealtime();
+            if (startTick >= cutoff.deadline() || mustDiscard(startTick)) return;
             final String mode = "MIC";
             final VadWebRTC vad;
             try {
@@ -97,20 +110,21 @@ public final class AudioEngine {
             long lastData = startTick, nextLevel = startTick, nextCheck = startTick + 1000;
             long samplesRead = 0;
             while (!cancelled) {
-                // A nonblocking batch read bounds stop latency even after a driver disconnect.
+                // A delayed driver read can straddle a pause even when the sample counter lags.
+                // Drop the entire block. Manual stop still drains valid pre-stop samples below.
+                if (mustDiscard(SystemClock.elapsedRealtime())) break;
                 int count = record.read(block, 0, block.length, AudioRecord.READ_NON_BLOCKING);
                 long tick = SystemClock.elapsedRealtime();
-                long stopped = stopAt;
+                if (mustDiscard(tick)) break;
+                long deadline = cutoff.deadline();
+                boolean stopped = tick >= deadline;
                 if (cancelled) break;
                 if (count < 0 || record.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
-                    if (stopped != Long.MAX_VALUE) break;
+                    if (stopped) break;
                     throw new IOException("麦克风连接中断，请检查设备后重试");
                 }
-                if (stopped != Long.MAX_VALUE) {
-                    long remaining = (stopped - startTick) * (RATE / 1000) - samplesRead;
-                    if (remaining <= 0) break;
-                    count = (int) Math.min(count, remaining);
-                }
+                // Bound a manual stop or an unexpectedly fast driver by the source sample clock.
+                count = PauseSchedule.Cutoff.allowed(deadline,startTick,samplesRead,count);
                 if (count > 0) {
                     lastData = tick;
                     samplesRead += count;
@@ -118,7 +132,7 @@ public final class AudioEngine {
                     clips.append(block, count);
                     failedWrite = false;
                 }
-                if (stopped != Long.MAX_VALUE && count < block.length) break;
+                if (stopped && count < block.length) break;
                 if (tick - lastData >= 5000) {
                     throw new IOException("麦克风连续 5 秒没有返回数据，请重新启动录音");
                 }
@@ -134,7 +148,7 @@ public final class AudioEngine {
                     nextLevel = tick + 500;
                 }
                 // The platform buffer holds at least a second. Drain backlogs without sleeping.
-                if (count < block.length) Thread.sleep(125);
+                if (count < block.length) Thread.sleep(Math.max(1,Math.min(125,deadline-tick)));
             }
         } finally {
             try {

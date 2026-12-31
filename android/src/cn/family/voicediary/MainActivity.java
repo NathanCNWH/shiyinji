@@ -167,7 +167,7 @@ public class MainActivity extends Activity {
                 serverChanged();
                 return;
             }
-            icons[2].recording(RecorderService.running);
+            icons[2].recording(RecorderService.running && !RecorderService.paused);
             recorder.refresh();
             ui.postDelayed(this, selected == 2 && RecorderService.running ? 250 : 1000);
         }
@@ -204,6 +204,7 @@ public class MainActivity extends Activity {
             serverChanged();
         pages.onResume();
         settings.onResume();
+        recorder.onResume();
         refresh();
     }
 

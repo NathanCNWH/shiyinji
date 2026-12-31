@@ -140,6 +140,9 @@ def test_pair_once_upload_only_status_and_revocation(api, phone):
     listed = api.get("/api/recorders")
     (device,) = listed.json()["devices"]
     assert all(device[k] == value for k, value in status.items())
+    paused = {**status, "state": "paused"}
+    assert phone.post("/api/device/status", json=paused).is_success
+    assert api.get("/api/recorders").json()["devices"][0]["state"]=="paused"
     assert (
         "digest" not in device and phone.headers["authorization"][7:] not in listed.text
     )

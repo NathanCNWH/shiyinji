@@ -857,3 +857,114 @@ def test_punctuation_preflight_trash_hide_restore_and_idempotency(diary, api):
     assert scalar(diary, "SELECT COUNT(*) FROM clip_deletions") == 0
     assert scalar(diary, "SELECT COUNT(*) FROM line_deletions") == 2
     assert (diary.root / "audio/r/a/clean.wav").is_file()
+
+
+@pytest.mark.parametrize('text',[
+    '<asr_text>', '<ASR_TEXT>system', '<asr_text> system。', '<|endoftext|>Human:',
+    ' <|endoftext|> HUMAN： ', 'Huh.', 'HMM...', 'hmm！', 'Hmm。'
+])
+def test_stray_asr_controls_and_isolated_english_fillers(text):
+    assert retention.asr_artifact(text)
+
+
+@pytest.mark.parametrize('text',[
+    '系统', 'system', '提到了一个系统。', '提纲', '提出', '不', '我没听懂 Huh.',
+    'Huh, really?', 'Hmm 你好', 'H.M.M.', 'human:', 'assistant', '<asrtext>',
+    '<asr_text>系统需要更新', '<|endoftext|>Human: 有人吗？', 'Humming', '100'
+])
+def test_artifact_filter_does_not_delete_meaningful_sentences(text):
+    assert not retention.asr_artifact(text)
+
+
+def test_new_artifacts_disappear_without_storing_or_trashing_only_draft(diary, monkeypatch):
+    clean=prepare_job(diary)
+    fake_asr(monkeypatch,['<asr_text>', 'Hmm.', '<|endoftext|>Human:', 'Huh.'])
+    assert jobs.run_one(diary)
+    assert not clean.exists()
+    assert scalar(diary,'SELECT COUNT(*) FROM lines')==0
+    assert scalar(diary,'SELECT deleted_at FROM clip_deletions')==0
+    assert scalar(diary,'SELECT state FROM recordings')=='silent'
+
+
+def test_new_mixed_draft_preserves_real_text_and_reversible_system(diary, monkeypatch):
+    clean=prepare_job(diary)
+    fake_asr(monkeypatch,['<asr_text>system', 'Huh.', '系统','提到了一个系统。'])
+    assert jobs.run_one(diary)
+    assert clean.is_file()
+    with diary.db() as db:
+        assert [r[0] for r in db.execute('SELECT text FROM lines ORDER BY id')]==['系统','提到了一个系统。']
+        assert db.execute('SELECT deleted_at FROM line_deletions').fetchone()[0]>0
+
+
+def test_mixed_and_whole_artifact_cleanup_is_idempotent_and_not_recoverable(diary,api):
+    files=[track(diary,cid) for cid in ['a','b','c']]
+    with diary.db() as db:
+        insert(db,'a',text='<asr_text>')
+        mixed=insert(db,'b',text=' Hmm. ')
+        normal=insert(db,'c',text='提到了一个系统。')
+        db.execute("INSERT INTO lines(clip,start_ms,end_ms,speaker,text) VALUES('b',20,1010,'','好呀。')")
+        before=db.total_changes
+        report=retention.preview_artifacts(db)
+        assert db.total_changes==before and report['trash_clips']==report['hide_lines']==1
+    assert all(p.exists() for p in files)
+    report=retention.remove_artifacts(diary)
+    assert report['released']==1 and report['pending_release']==0
+    assert not files[0].exists() and files[1].exists() and files[2].exists()
+    with diary.db() as db:
+        assert db.execute("SELECT deleted_at FROM clip_deletions WHERE clip='a'").fetchone()[0]==0
+        assert db.execute("SELECT deleted_at FROM line_deletions WHERE line_id=?",(mixed,)).fetchone()[0]==0
+        assert db.execute("SELECT text FROM lines WHERE id=?",(normal,)).fetchone()[0]=='提到了一个系统。'
+        assert db.execute("SELECT state FROM recordings").fetchone()[0]=='ready'
+        assert db.execute("SELECT text FROM lines WHERE clip='b' AND id<>?",(mixed,)).fetchone()[0]=='好呀。'
+    assert action(api,f'line/{mixed}/restore').status_code==410
+    assert action(api,'clip/a/restore').status_code==410
+    assert retention.remove_artifacts(diary)['initialized']
+
+
+def test_artifact_cleanup_respects_all_sources_and_manual_decisions(diary):
+    import json
+    with diary.db() as db:
+        marked=insert(db,'marked',text='<asr_text>')
+        db.execute("INSERT INTO recap_cursor VALUES(?,?)",(f'mark:1970-01-01:{marked}','1'))
+        edited=insert(db,'edited',text='<asr_text>system')
+        db.execute("INSERT INTO line_text_versions(line_id,version,text) VALUES(?,1,'真话')",(edited,))
+        manual=insert(db,'manual',text='Huh.')
+        db.execute("INSERT INTO speaker_manual VALUES(?,'已更正')",(manual,))
+        sample=insert(db,'sample',text='Hmm.')
+        db.execute("INSERT INTO family_members(name) VALUES('测试')")
+        db.execute("INSERT INTO speaker_features(line_id,signature,voiced_ms) VALUES(?,'a',2200)",(sample,))
+        db.execute("INSERT INTO member_samples(line_id,member_id) VALUES(?,1)",(sample,))
+        first=insert(db,'one',text='Huh.')
+        second=insert(db,'two',text='<asr_text>')
+        db.execute("""INSERT INTO highlights(id,day,clip,start_ms,end_ms,title,category,reason,quote,first_line,last_line)
+          VALUES('abc','1970-01-01','one',10,2010,'x','x','x','x',?,?)""",(first,second))
+        db.execute("INSERT INTO recap_cursor VALUES('sources:abc',?)",(json.dumps([{'clip':'one'},{'clip':'two'}]),))
+    report=retention.remove_artifacts(diary)
+    assert report['released']==report['hide_lines']==0
+    assert report['protected_lines']==6
+    assert scalar(diary,'SELECT COUNT(*) FROM member_samples')==1
+    assert scalar(diary,'SELECT COUNT(*) FROM clip_deletions')==0
+
+
+def test_artifact_cleanup_shared_audio_keeps_remaining_owner(diary):
+    p=track(diary,'a')
+    with diary.db() as db:
+        insert(db,'a',text='Huh.')
+        insert(db,'b',text='这里还有其他发言',clean='a/clean.wav')
+    retention.remove_artifacts(diary)
+    assert p.is_file()
+    assert scalar(diary,"SELECT clean FROM clips WHERE id='b'")=='a/clean.wav'
+
+
+def test_cleanup_protects_highlight_range_but_not_an_unrelated_line(diary):
+    wav=track(diary,"x")
+    with diary.db() as db:
+        first=insert(db,"x",text='说了件有趣的事')
+        linked=db.execute("INSERT INTO lines(clip,start_ms,end_ms,speaker,text) VALUES('x',400,800,'','Hmm.')").lastrowid
+        stray=db.execute("INSERT INTO lines(clip,start_ms,end_ms,speaker,text) VALUES('x',1200,1600,'','<asr_text>')").lastrowid
+        db.execute("""INSERT INTO highlights(id,day,clip,start_ms,end_ms,title,category,reason,quote,first_line,last_line)
+           VALUES('ff','1970-01-01','x',10,800,'t','c','r','q',?,?)""",(first,linked))
+    summary=retention.remove_artifacts(diary)
+    assert summary["protected_lines"]==summary["hide_lines"]==1 and wav.is_file()
+    assert scalar(diary,"SELECT line_id FROM line_deletions")==stray
+    assert scalar(diary,"SELECT count(*) FROM highlights")==1

@@ -1,5 +1,6 @@
 """One-time diary migration and bounded, retryable cleanup of clip-owned WAVs."""
 
+import json
 import logging
 import os
 import stat
@@ -16,6 +17,7 @@ _BATCH = 32
 _MIGRATION = "retention1"
 _FILLER_MIGRATION = "fillers1"
 _PUNCT_MIGRATION = "punct1"
+_ARTIFACT_MIGRATION = "asr-artifacts-1"
 _FILLERS = frozenset("嗯呃啊唔噢哦额哎哼")
 
 
@@ -48,6 +50,20 @@ def filler(text):
 def only_punctuation(text):
     """Punctuation-only historical drafts. Do not remove digits, emoji or real text."""
     return bool(text.strip()) and not _content(text)
+
+
+def asr_artifact(text):
+    """Only full, unedited ASR outputs. Never strip tokens out of actual speech."""
+    value = unicodedata.normalize("NFKC", text).casefold().strip()
+    value = value.rstrip(".,!?;:。，、… \t\r\n")
+    if value in ("huh", "hmm"):
+        return True
+    # Require a real control token before a role. Plain 'system' and '系统'
+    # retain the earlier reversible policy. Do not normalize internal punctuation.
+    for marker in ("<asr_text>", "<|endoftext|>"):
+        if value.startswith(marker):
+            return value[len(marker) :].strip() in ("", "system", "human", "系统")
+    return False
 
 
 def _candidates(db):
@@ -125,8 +141,7 @@ def _draft_candidates(db, marker, matches):
     protected_clips = {
         row[0]
         for row in db.execute(
-            """SELECT clip FROM highlights
-           UNION SELECT target FROM refinements WHERE kind='clip'
+            """SELECT target FROM refinements WHERE kind='clip'
            UNION SELECT clip FROM trial_refs
            UNION SELECT clip FROM trials
            UNION SELECT clip FROM member_rematch
@@ -144,6 +159,33 @@ def _draft_candidates(db, marker, matches):
            UNION SELECT line_id FROM member_exclusions"""
         )
     }
+    # Preserve the first and all subsequent sources of a multi-file highlight.
+    # For artifact cleanup only, words outside the cited ranges can still be
+    # removed without touching the recording or the highlight itself.
+    spans = {}
+    linked = {}
+    for key, value in db.execute(
+        "SELECT day,stamp FROM recap_cursor WHERE day LIKE 'sources:%' OR day LIKE 'mark:%'"
+    ):
+        if key.startswith("sources:"):
+            linked[key[8:]] = json.loads(value)
+        elif key.startswith("mark:") and key.rsplit(":", 1)[-1].isdigit():
+            protected_lines.add(int(key.rsplit(":", 1)[-1]))
+    for hid, cid, first, last in db.execute(
+        "SELECT id,clip,first_line,last_line FROM highlights"
+    ):
+        blocks = linked.get(hid) or [dict(clip=cid, first_line=first, last_line=last)]
+        if cid not in {block["clip"] for block in blocks}:
+            protected_clips.add(cid)
+        for block in blocks:
+            if marker != _ARTIFACT_MIGRATION or not (
+                block.get("first_line") and block.get("last_line")
+            ):
+                protected_clips.add(block["clip"])
+            else:
+                spans.setdefault(block["clip"], []).append(
+                    (block["first_line"], block["last_line"])
+                )
     # The review table uses string targets even for integer line IDs.
     reviewed = {
         row[0] for row in db.execute("SELECT target FROM refinements WHERE kind='line'")
@@ -153,13 +195,27 @@ def _draft_candidates(db, marker, matches):
            JOIN clips c ON c.id=l.clip JOIN recordings r ON r.id=c.parent
            WHERE c.done=1 AND c.clean<>'' AND r.state='ready'
              AND c.id NOT IN (SELECT clip FROM clip_deletions)
-           ORDER BY l.clip,l.id"""
+           ORDER BY l.clip,l.start_ms,l.id"""
     )
     trash, hide = [], []
     protected = trash_lines = hide_clips = 0
     for cid, group in groupby(rows, key=lambda row: row[0]):
         eligible = []
-        whole_clip = True
+        whole_clip = cid not in spans
+        if cid in spans:
+            group = list(group)
+            positions = {row[1]: i for i, row in enumerate(group)}
+            for first, last in spans[cid]:
+                if (
+                    first not in positions
+                    or last not in positions
+                    or positions[first] > positions[last]
+                ):
+                    protected_clips.add(cid)
+                    break
+                protected_lines.update(
+                    row[1] for row in group[positions[first] : positions[last] + 1]
+                )
         for _, lid, text in group:
             if not matches(text):
                 # Includes system placeholders, whether hidden or restored.
@@ -201,6 +257,47 @@ def preview_fillers(db):
 
 def preview_punctuation(db):
     return _draft_candidates(db, _PUNCT_MIGRATION, only_punctuation)[0]
+
+
+def preview_artifacts(db):
+    """Read-only cross-date preflight. Return aggregate counts, never transcripts."""
+    return _draft_candidates(db, _ARTIFACT_MIGRATION, asr_artifact)[0]
+
+
+def remove_artifacts(store):
+    """Explicit, one-time cleanup, before serving requests. Zero is permanent."""
+    with store.db() as db:
+        db.execute("BEGIN IMMEDIATE")
+        summary, clips, lines = _draft_candidates(db, _ARTIFACT_MIGRATION, asr_artifact)
+        if summary["initialized"]:
+            return summary
+        _apply(db, _ARTIFACT_MIGRATION, 0, clips, lines)
+        # Keep row IDs stable and FK references intact. A removed fragment
+        # cannot be restored as a hidden sentence, nor become a new quotation.
+        for values, column in ((lines, "id"), (clips, "clip")):
+            for i in range(0, len(values), 400):
+                group = values[i : i + 400]
+                marks = ",".join("?" for _ in group)
+                db.execute(
+                    f"UPDATE lines SET text='' WHERE {column} IN ({marks})", group
+                )
+        for i in range(0, len(clips), 400):
+            group = clips[i : i + 400]
+            marks = ",".join("?" for _ in group)
+            db.execute(
+                f"""UPDATE recordings SET state='silent'
+                    WHERE state='ready'
+                      AND id IN (SELECT parent FROM clips WHERE id IN ({marks}))
+                      AND NOT EXISTS (
+                         SELECT 1 FROM clips c WHERE c.parent=recordings.id
+                         AND c.id NOT IN (SELECT clip FROM clip_deletions WHERE deleted_at=0)
+                      )""",
+                group,
+            )
+    # Never unlink before the transaction commits. Failed releases are picked
+    # up by the existing bounded purge worker, including after a restart.
+    released = sum(purge_clip(store, cid) for cid in clips)
+    return dict(summary, released=released, pending_release=len(clips) - released)
 
 
 def _apply(db, marker, stamp, clips, lines):

@@ -206,7 +206,7 @@ def _header(db, store, day, index, session_count):
     status = _status(db, day)
     hidden = db.execute(
         """SELECT COUNT(*) FROM line_deletions d JOIN lines l ON l.id=d.line_id
-           WHERE l.start_ms>=? AND l.start_ms<? AND l.clip NOT IN (SELECT clip FROM clip_deletions)""",
+           WHERE d.deleted_at>0 AND l.start_ms>=? AND l.start_ms<? AND l.clip NOT IN (SELECT clip FROM clip_deletions)""",
         (lo, hi),
     ).fetchone()[0]
     return dict(
@@ -419,7 +419,7 @@ def _removed(db, store, day, offset, limit, whole):
             for r in db.execute(
                 """SELECT l.id,l.clip,l.start_ms,l.end_ms,l.speaker,l.text,d.deleted_at
                FROM line_deletions d JOIN lines l ON l.id=d.line_id
-               WHERE l.start_ms>=? AND l.start_ms<? AND l.clip NOT IN (SELECT clip FROM clip_deletions)
+               WHERE d.deleted_at>0 AND l.start_ms>=? AND l.start_ms<? AND l.clip NOT IN (SELECT clip FROM clip_deletions)
                ORDER BY d.deleted_at DESC,l.id DESC LIMIT ? OFFSET ?""",
                 (*bounds(day), limit, page["offset"]),
             )

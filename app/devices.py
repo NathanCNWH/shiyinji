@@ -172,7 +172,7 @@ def install(app, store, lock, upload):
         pending = data.get("pending", 0)
         battery = data.get("battery", -1)
         if (
-            state not in ("listening", "recording", "stopped", "error", "waiting")
+            state not in ("listening", "recording", "paused", "stopped", "error", "waiting")
             or mode not in (*MODES, "")
             or type(pending) != int
             or not 0 <= pending <= 100000

@@ -1,5 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="cn.family.voicediary"
-    android:versionCode="12" android:versionName="0.3.8">
+    android:versionCode="13" android:versionName="0.3.9">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35"/>
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
@@ -9,6 +9,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <uses-permission android:name="android.permission.WAKE_LOCK"/>
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM"/>
     <uses-feature android:name="android.hardware.microphone" android:required="true"/>
     <application android:allowBackup="false" android:usesCleartextTraffic="true" android:icon="@drawable/logo"
         android:label="拾音记" android:theme="@style/DiaryTheme">

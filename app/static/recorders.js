@@ -8,6 +8,7 @@
     paired: "已配对",
     listening: "等待声音",
     recording: "录音中",
+    paused: "定时暂停",
     stopped: "已停止",
     error: "录音异常",
     waiting: "等待上传",

@@ -230,6 +230,11 @@ def install(app, store):
                 (lid,),
             ).fetchone():
                 raise HTTPException(404, "找不到语句。")
+            if db.execute(
+                "SELECT 1 FROM line_deletions WHERE line_id=? AND deleted_at=0",
+                (lid,),
+            ).fetchone():
+                raise HTTPException(410, "这条无效转写已清理。")
             if hide:
                 db.execute(
                     "INSERT OR IGNORE INTO line_deletions(line_id,deleted_at) VALUES(?,?)",

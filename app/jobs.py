@@ -159,7 +159,7 @@ def _draft_windows(part, sentences):
         end = min(part["end_ms"], part["start_ms"] + sentence["end_ms"])
         if not isinstance(text, str) or start < part["start_ms"] or end <= start:
             raise cloud.CloudError("转写内容或时间与录音不符，已保留音频，请重试。")
-        if any(ch.isalnum() for ch in text):
+        if any(ch.isalnum() for ch in text) and not retention.asr_artifact(text):
             windows.append((start, end, sentence["speaker"], text))
     return windows
 

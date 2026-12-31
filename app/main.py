@@ -59,6 +59,10 @@ def application(root=None, worker=True):
         threads = []
         if worker:
             retention.initialize(state.store)
+            if os.getenv("DIARY_PURGE_ASR_ARTIFACTS") == "1":
+                cleaned = retention.remove_artifacts(state.store)
+                if not cleaned["initialized"]:
+                    logging.getLogger("diary").info("异常初稿清理完成 %s",cleaned)
             member_backfill.initialize(state.store)
             with state.store.db() as db:
                 review.queue_previous_conversations(db)
@@ -150,7 +154,7 @@ def application(root=None, worker=True):
         return JSONResponse(
             {
                 "status": "ok" if ff else "missing_ffmpeg",
-                "version": "0.13.0",
+                "version": "0.14.0",
                 "voice_route": local_asr.route(),
                 "voice_compute": local_asr.status(),
             },
@@ -444,7 +448,7 @@ def application(root=None, worker=True):
             )
             hidden = rows(
                 """SELECT l.id,l.clip,l.start_ms,l.end_ms,l.speaker,l.text FROM lines l
-                         JOIN line_deletions d ON l.id=d.line_id WHERE l.start_ms>=? AND l.start_ms<? AND l.clip NOT IN (SELECT clip FROM clip_deletions) ORDER BY d.deleted_at DESC,l.id DESC""",
+                         JOIN line_deletions d ON l.id=d.line_id WHERE d.deleted_at>0 AND l.start_ms>=? AND l.start_ms<? AND l.clip NOT IN (SELECT clip FROM clip_deletions) ORDER BY d.deleted_at DESC,l.id DESC""",
                 a,
                 b,
             )

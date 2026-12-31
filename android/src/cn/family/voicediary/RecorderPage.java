@@ -2,6 +2,9 @@ package cn.family.voicediary;
 
 import android.Manifest;
 import android.app.NotificationManager;
+import android.app.TimePickerDialog;
+import android.widget.Switch;
+import java.time.ZoneId;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Canvas;
@@ -45,7 +48,10 @@ final class RecorderPage {
     private Sheet decision, queue;
     private TextView queueTitle, recent, progress;
     private Button retry;
-    private boolean wasActive;
+    private boolean wasActive, wasPaused;
+    private TextView scheduleLabel,scheduleHint;
+    private String shownSchedule="",shownChange="";
+    private PauseEditor pauseEditor;
 
     RecorderPage(MainActivity activity) { a = activity; }
     private int px(int n) { return dp(a, n); }
@@ -116,6 +122,22 @@ final class RecorderPage {
         hint = add(content,center(a,"",13,GREY,false), 5);
         content.addView(new View(a), new LinearLayout.LayoutParams(1,px(21),.45f));
 
+        LinearLayout timing=row(a);
+        timing.setPadding(px(16),px(11),px(12),px(11));
+        timing.setBackground(round(a,PALE,15));
+        LinearLayout labels=column(a);
+        add(labels,text(a,"定时暂停",16,INK,true),0);
+        scheduleLabel=add(labels,text(a,"",13,GREY,false),3);
+        timing.addView(labels,new LinearLayout.LayoutParams(0,-2,1));
+        scheduleHint=text(a,"",13,GREEN,false);
+        scheduleHint.setMaxWidth(px(133));
+        timing.addView(scheduleHint,-2,-2);
+        timing.addView(new Symbol(a,Symbol.RIGHT),px(20),px(23));
+        timing.setFocusable(true);
+        timing.setOnClickListener(v->{if(pauseEditor==null){pauseEditor=new PauseEditor();pauseEditor.sheet.show();}});
+        add(content,timing,0);
+        shownSchedule="";shownChange="";
+
         LinearLayout status = row(a);
         status.setPadding(px(16),px(12),px(12),px(12));
         status.setBackground(round(a, PALE, 15));
@@ -129,7 +151,7 @@ final class RecorderPage {
         status.addView(new Symbol(a, Symbol.RIGHT), px(21), px(21));
         status.setOnClickListener(v -> a.showQueue());
         status.setFocusable(true);
-        add(content, status, 0);
+        add(content, status, 10);
 
         wasActive = !RecorderService.running;
         refresh();
@@ -138,9 +160,120 @@ final class RecorderPage {
 
     void hide() {
         visible = false;
+        if(pauseEditor!=null)pauseEditor.sheet.dismiss();
         if (decision != null) decision.dismiss();
         if (queue != null) queue.dismiss();
         decision = queue = null;
+    }
+
+    void onResume(){
+        if(pauseEditor!=null)pauseEditor.permissionState();
+        RecorderService.recheckIfRunning(a);
+    }
+
+    private final class PauseEditor {
+        final Sheet sheet = new Sheet(a,"定时暂停");
+        final ArrayList<PauseSchedule.Window> ranges = new ArrayList<>();
+        final Switch enabled = new Switch(a);
+        final LinearLayout list;
+        final TextView summary;
+        TextView permission;
+        Button grant;
+        TimePickerDialog picker;
+
+        PauseEditor() {
+            PauseSchedule saved=RecorderService.schedule(a);
+            ranges.addAll(saved.windows);
+            enabled.setText("每天按时暂停"); enabled.setTextSize(16); enabled.setTextColor(INK);
+            enabled.setMinHeight(px(48)); enabled.setChecked(saved.enabled);
+            add(sheet.box,enabled,8);
+            sheet.explain("按手机本地时间生效。暂停时保存此前有声片段并关闭麦克风，待传录音继续上传。重叠时段自动合并。");
+            list=add(sheet.box,column(a),4);
+            sheet.action("添加暂停时段",MINT,GREEN,v->edit(-1));
+            summary=sheet.explain("");
+            if(Build.VERSION.SDK_INT>=31){
+                permission=sheet.explain("");
+                grant=sheet.action("允许准时恢复",MINT,GREEN,v->{
+                    try{
+                        Intent intent=new Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                                android.net.Uri.parse("package:"+a.getPackageName()));
+                        a.startActivity(intent);
+                    }catch(RuntimeException unavailable){
+                        a.notice("请在系统设置的「闹钟和提醒」中允许拾音记使用此权限。");
+                    }
+                });
+                permissionState();
+            }
+            sheet.explain("修改立即生效。手动停止、重启或系统中断后，需手动开启。");
+            sheet.action("完成",GREEN,WHITE,v->sheet.dismiss());
+            sheet.setOnDismissListener(d->{
+                if(picker!=null)picker.dismiss();
+                pauseEditor=null;
+            });
+            enabled.setOnCheckedChangeListener((v,on)->commit());
+            draw(saved);
+        }
+        void permissionState(){
+            if(permission==null)return;
+            boolean allowed=RecorderService.precise(a);
+            permission.setText(allowed?"闹钟和提醒已允许，已启用准时恢复。":
+                    "闹钟和提醒尚未允许。锁屏或省电时恢复收音可能延迟，不影响普通录音。可选择开启该权限。");
+            grant.setVisibility(allowed?View.GONE:View.VISIBLE);
+        }
+        void draw(PauseSchedule plan) {
+            list.removeAllViews();
+            enabled.setEnabled(!ranges.isEmpty());
+            for(int i=0;i<ranges.size();i++){
+                int index=i;
+                LinearLayout bar=add(list,row(a),7);
+                Button times=button(a,ranges.get(i).label(),PALE,INK,v->edit(index));
+                times.setContentDescription("修改暂停时段，"+ranges.get(i).label());
+                bar.addView(times,new LinearLayout.LayoutParams(0,-2,1));
+                bar.addView(button(a,"移除",WHITE,DANGER,v->{
+                    ranges.remove(index);
+                    if(ranges.isEmpty()&&enabled.isChecked())enabled.setChecked(false);
+                    else commit();
+                }),-2,-2);
+            }
+            summary.setTextColor(plan.fullDay()?DANGER:GREY);
+            summary.setText(plan.fullDay()?"这些时段覆盖全天，常驻收音会一直暂停。":
+                    plan.enabled?(RecorderService.running?plan.at(System.currentTimeMillis(),ZoneId.systemDefault()).transition:
+                    "已启用，开启常驻收音后生效。"):ranges.isEmpty()?"请先添加时段。":"定时暂停已关闭。");
+        }
+        void commit() {
+            PauseSchedule plan=new PauseSchedule(enabled.isChecked(),ranges);
+            Transport.pref(a).edit().putString(PauseSchedule.KEY,plan.encode()).apply();
+            draw(plan);refresh();
+        }
+        void choose(String title,int value,java.util.function.IntConsumer accepted){
+            picker=new TimePickerDialog(a,(v,h,m)->{
+                if(sheet.isShowing())accepted.accept(h*60+m);
+            },value/60,value%60,true);
+            picker.setTitle(title);picker.show();
+        }
+        void edit(int index){
+            PauseSchedule.Window old=index<0?null:ranges.get(index);
+            choose("开始暂停",old==null?23*60:old.start,from->
+                choose("恢复收音 · "+PauseSchedule.clock(from)+" 开始暂停",old==null?7*60:old.end,to->{
+                    if(from==to){a.notice("开始和结束时间不能相同");return;}
+                    PauseSchedule.Window item=new PauseSchedule.Window(from,to);
+                    if(index<0)ranges.add(item);else ranges.set(index,item);
+                    if(ranges.size()==1&&index<0&&!enabled.isChecked())enabled.setChecked(true);
+                    else commit();
+                }));
+        }
+    }
+
+    private void refreshSchedule() {
+        String saved=Transport.pref(a).getString(PauseSchedule.KEY,PauseSchedule.DEFAULT);
+        String next=RecorderService.nextChange();
+        if(saved.equals(shownSchedule)&&next.equals(shownChange))return;
+        shownSchedule=saved;shownChange=next;
+        PauseSchedule plan=PauseSchedule.decode(saved);
+        String info=!plan.enabled?"已关闭":plan.fullDay()?"全天暂停":plan.windows.get(0).label()
+                +(plan.windows.size()>1?" 等 "+plan.windows.size()+" 个时段":"");
+        scheduleLabel.setText(info);
+        scheduleHint.setText(next.isEmpty()?"按手机本地时间":next);
     }
 
     private void ask() {
@@ -155,7 +288,12 @@ final class RecorderPage {
         dialog.explain(stop ? "当前有声片段会保存并上传。下次需要手动重新开始收音。"
                 : "请先征得在场人的同意。锁屏时麦克风也会运行，有声音时保存片段并上传至当前服务器。"
                 + "可随时从录音页或常驻通知停止。");
-        if (!stop) dialog.explain(Transport.host(a));
+        if (!stop) {
+            dialog.explain(Transport.host(a));
+            PauseSchedule.Phase phase=RecorderService.schedule(a).at(System.currentTimeMillis(),ZoneId.systemDefault());
+            if(!phase.transition.isEmpty())dialog.explain(
+                    (phase.paused?"现在处于暂停时段，开启后麦克风保持关闭。":"定时暂停已开启。")+phase.transition);
+        }
         dialog.action(stop ? "停止并保存" : "确认开始", stop ? DANGER : GREEN, WHITE, v -> {
             dialog.dismiss();
             if (stop != RecorderService.running) return;
@@ -168,7 +306,7 @@ final class RecorderPage {
                 }
             }
         });
-        dialog.action(stop ? "继续收音" : "取消", WHITE, GREY, v -> dialog.dismiss());
+        dialog.action(stop && !RecorderService.paused ? "继续收音" : "取消", WHITE, GREY, v -> dialog.dismiss());
         dialog.show();
     }
 
@@ -213,7 +351,7 @@ final class RecorderPage {
         try {
             requestTick = SystemClock.elapsedRealtime();
             starting = true;
-            a.startForegroundService(new Intent(a, RecorderService.class));
+            a.startForegroundService(new Intent(a, RecorderService.class).setAction(RecorderService.START));
         } catch (RuntimeException e) {
             starting = false;
             a.notice("无法开启麦克风，请检查录音权限后重试");
@@ -279,33 +417,36 @@ final class RecorderPage {
         if (queue != null && queue.isShowing()) refreshQueue(now);
         if (!visible) return;
         boolean active = RecorderService.running;
+        boolean paused=active&&RecorderService.paused;
+        refreshSchedule();
         if (active || SystemClock.elapsedRealtime()-requestTick > 3500 || !RecorderService.problem.isEmpty())
             starting = false;
         String target = Transport.host(a);
         String problem = RecorderService.problem;
         boolean missing = target.isEmpty();
-        if (active != wasActive) {
-            wasActive = active;
+        if (active != wasActive || paused != wasPaused) {
+            wasActive = active;wasPaused=paused;
             capture.setBackground(round(a,active ? 0xfffaebe5 : MINT, 60));
             face.setBackground(round(a,active ? CORAL : GREEN, 60));
             square.setVisibility(active ? View.VISIBLE : View.GONE);
             glyph.setVisibility(active ? View.GONE : View.VISIBLE);
-            dot.tint(active ? CORAL : 0xff8793aa);
+            dot.tint(paused ? GREEN : active ? CORAL : 0xff8793aa);
             wave.reset();
         }
         host.setText(missing ? "连接服务器" : target.replace("http://",""));
         state.setText(RecorderService.ending ? "正在保存…" : starting ? "正在开启…" :
-                (active ? "常驻收音中" : "收音已停止"));
-        long elapsed = active ? Math.max(0, SystemClock.elapsedRealtime()-RecorderService.start)/1000 : 0;
+                (paused ? "定时暂停中" : active ? "常驻收音中" : "收音已停止"));
+        long elapsed = RecorderService.elapsed()/1000;
         clock.setText(String.format(Locale.ROOT,"%02d:%02d:%02d", elapsed/3600,elapsed/60%60, elapsed%60));
-        wave.update(active);
-        action.setText(active ? "停止并保存" : missing ? "配对服务器" : "开始常驻收音");
+        wave.update(active&&!paused);
+        action.setText(paused ? "停止常驻收音" : active ? "停止并保存" : missing ? "配对服务器" : "开始常驻收音");
         capture.setContentDescription(action.getText());
         capture.setEnabled(!RecorderService.ending && !starting && !Transport.switching);
         capture.setAlpha(capture.isEnabled() ? 1f : .55f);
         boolean interrupted = !active && Transport.pref(a).getBoolean("interrupted",false);
         hint.setTextColor(!problem.isEmpty() || interrupted ? DANGER : GREY);
         hint.setText(!problem.isEmpty() ? problem : interrupted ? "上次录音被打断，请手动重新开启"
+                : paused ? "麦克风已关闭，待传录音继续上传"
                 : active ? (RecorderService.writing ? "正在保存声音，锁屏可继续收音" : "有声音时才保存，锁屏可继续收音")
                 : "开始前请先征得在场人的同意");
         syncTitle.setText(missing ? "等待配对" : Transport.busy ? "正在上传" : Transport.backlog > 0
