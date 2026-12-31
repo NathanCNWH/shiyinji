@@ -155,7 +155,7 @@ def application(root=None, worker=True):
         return JSONResponse(
             {
                 "status": "ok" if ff else "missing_ffmpeg",
-                "version": "0.15.0",
+                "version": "0.15.1",
                 "speaker_turns": turns.enabled(),
                 "voice_route": local_asr.route(),
                 "voice_compute": local_asr.status(),

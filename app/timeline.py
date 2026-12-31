@@ -63,7 +63,7 @@ def _day_index(db, day, clips, search):
             continue
         prior = "" if fid or initial in ("未确认", "未知") else initial
         base = label or (f"讲话人 {number}" if number else prior) or speakers.UNKNOWN
-        if base != speakers.UNKNOWN:
+        if base not in (speakers.UNKNOWN, speakers.MULTIPLE):
             options[c["session_id"]][base] = None
         rows.append(
             (

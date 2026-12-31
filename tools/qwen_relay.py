@@ -26,6 +26,12 @@ LIMIT = 512 * 1024
 ASR_LIMIT = 768 * 1024
 ASR_MODEL = "stt-qwen3-asr-600m-int8"
 ASR_FIELDS = {"model": ASR_MODEL, "language": "zh"}
+DIARIZATION_HEADER = "X-Diarization-Config"
+# A standalone relay only accepts the exact wire value selected by the caller.
+DIARIZATION_CONFIG = (
+    '{"window_shift_ratio":0.18,"threshold":0.35,"min_duration_on":0.14,'
+    '"min_duration_off":0.12,"num_clusters":-1}'
+)
 _WAV = struct.Struct("<4sI4s4sIHHIIHH4sI")
 
 
@@ -145,8 +151,12 @@ def _add_audio(app, origin, service_key, access_key):
     @app.post("/v1/audio/transcriptions", dependencies=[Depends(authorize)])
     async def transcribe(request: Request):
         diarize = request.url.path == "/v1/audio/diarization"
-        if diarize and request.headers.get("content-type") != "audio/wav":
-            return JSONResponse({"error": "expected audio/wav"}, 415)
+        if diarize:
+            if request.headers.getlist("content-type") != ["audio/wav"]:
+                return JSONResponse({"error": "expected audio/wav"}, 415)
+            config = request.headers.getlist(DIARIZATION_HEADER)
+            if config != [DIARIZATION_CONFIG]:
+                return JSONResponse({"error": "invalid speaker configuration"}, 400)
         received_at = time.monotonic()
         body = bytearray()
         try:
@@ -180,7 +190,11 @@ def _add_audio(app, origin, service_key, access_key):
             if diarize:
                 res = await app.state.audio_client.post(
                     origin.rstrip("/") + "/audio/diarization",
-                    headers={**headers, "Content-Type": "audio/wav"},
+                    headers={
+                        **headers,
+                        "Content-Type": "audio/wav",
+                        DIARIZATION_HEADER: config[0],
+                    },
                     content=audio,
                 )
             else:
@@ -194,14 +208,19 @@ def _add_audio(app, origin, service_key, access_key):
                 if res.status_code in (429, 503):
                     status = res.status_code
                 return JSONResponse({"error": "upstream unavailable"}, status)
-            data = res.json()
+            response_headers = {"Cache-Control": "no-store"}
             if diarize:
-                payload = _turns(data, (len(audio) - _WAV.size + 31) // 32)
+                echo = res.headers.get_list(DIARIZATION_HEADER)
+                if echo != config:
+                    raise ValueError
+                response_headers[DIARIZATION_HEADER] = echo[0]
+                payload = _turns(res.json(), (len(audio) - _WAV.size + 31) // 32)
             else:
+                data = res.json()
                 if not isinstance(data["text"], str):
                     raise TypeError
                 payload = {"text": data["text"]}
-            response = JSONResponse(payload, headers={"Cache-Control": "no-store"})
+            response = JSONResponse(payload, headers=response_headers)
             status = 200
             return response
         except httpx.TimeoutException:

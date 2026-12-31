@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS speaker_manual(
 """
 
 UNKNOWN = "待确认"
+MULTIPLE = "多人待确认"
 GAP = 90_000
 VECTOR = struct.Struct("<192f")
 WORKER = Path(__file__).with_name("speaker_worker.py")
@@ -120,7 +121,7 @@ def annotate(db, lines: list[dict]) -> None:
                 bool(r["label"]),
                 bool(r["label"] or r["number"]),
             )
-            if speaker != UNKNOWN and r["clip"] in groups:
+            if speaker not in (UNKNOWN, MULTIPLE) and r["clip"] in groups:
                 options[groups[r["clip"]][0]][speaker] = None
         for item in items:
             cid = item.get("clip") or item["recording_id"]
@@ -379,7 +380,8 @@ def _snapshot(store, db, cid, model):
     windows = [
         (r["id"], r["start_ms"] - base, r["end_ms"] - base)
         for r in db.execute(
-            "SELECT id,start_ms,end_ms FROM lines WHERE clip=? ORDER BY id", (cid,)
+            "SELECT id,start_ms,end_ms FROM lines WHERE clip=? AND speaker<>? ORDER BY id",
+            (cid, MULTIPLE),
         )
     ]
     return path, ":".join(signature), windows

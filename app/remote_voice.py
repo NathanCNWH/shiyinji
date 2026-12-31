@@ -18,6 +18,11 @@ from .cloud import CloudError
 RATE = 16_000
 MAX_SECONDS = 18
 MODEL = "stt-qwen3-asr-600m-int8"
+DIARIZATION_HEADER = "X-Diarization-Config"
+DIARIZATION_CONFIG = (
+    '{"window_shift_ratio":0.18,"threshold":0.35,"min_duration_on":0.14,'
+    '"min_duration_off":0.12,"num_clusters":-1}'
+)
 MAX_REPLY = 128 * 1024
 _RETRY_SECONDS = 20
 _retry_at = 0.0
@@ -185,10 +190,12 @@ def diarize(pcm, *, client):
         "POST",
         "/v1/audio/diarization",
         content=_wav_bytes(pcm),
-        headers={"Content-Type": "audio/wav"},
+        headers={"Content-Type": "audio/wav", DIARIZATION_HEADER: DIARIZATION_CONFIG},
         timeout=httpx.Timeout(7, connect=3),
     ) as response:
         response.raise_for_status()
+        if response.headers.get_list(DIARIZATION_HEADER) != [DIARIZATION_CONFIG]:
+            raise ValueError("speaker configuration was not confirmed")
         payload = bytearray()
         for chunk in response.iter_bytes():
             if len(payload) + len(chunk) > MAX_REPLY:

@@ -16,6 +16,11 @@ from app.cloud import CloudError
 
 HOST = "100.64.0.8"
 ORIGIN = f"http://{HOST}:18778/v1/audio/"
+TURN_HEADER = "X-Diarization-Config"
+TURN_CONFIG = (
+    '{"window_shift_ratio":0.18,"threshold":0.35,"min_duration_on":0.14,'
+    '"min_duration_off":0.12,"num_clusters":-1}'
+)
 
 
 @pytest.fixture
@@ -124,6 +129,40 @@ def test_invalid_pcm_is_not_sent(relay):
         with pytest.raises(CloudError):
             remote.transcribe(pcm)
     responses.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        [],
+        [(TURN_HEADER, TURN_CONFIG), (TURN_HEADER.lower(), TURN_CONFIG)],
+        [(TURN_HEADER, TURN_CONFIG.replace("0.35", "0.5"))],
+        [(TURN_HEADER, json.dumps(json.loads(TURN_CONFIG)))],
+        [(TURN_HEADER, TURN_CONFIG + "," + TURN_CONFIG)],
+    ],
+)
+def test_diarization_echo_required_without_disrupting_asr(relay, invalid):
+    _, responses = relay
+    pcm = bytes(32000)
+    payload = {"duration_ms": 1000, "segments": []}
+    responses.side_effect = [
+        httpx.Response(200, headers=invalid, json=payload),
+        httpx.Response(200, headers={TURN_HEADER.lower(): TURN_CONFIG}, json=payload),
+        httpx.Response(200, json={"text": "测试"}),
+    ]
+    with remote.relay_client() as client:
+        with pytest.raises(ValueError, match="configuration"):
+            remote.diarize(pcm, client=client)
+        assert remote.status() == "relay"
+        assert remote.diarize(pcm, client=client) == []
+        assert remote.transcribe(pcm, client=client) == "测试"
+    first, second, asr = [call.args[0] for call in responses.call_args_list]
+    for req in (first, second):
+        assert str(req.url) == ORIGIN + "diarization"
+        assert req.headers.get_list(TURN_HEADER) == [TURN_CONFIG]
+        assert req.headers["content-type"] == "audio/wav"
+        assert req.content[:4] == b"RIFF" and req.content[44:] == pcm
+    assert TURN_HEADER not in asr.headers
 
 
 @pytest.mark.parametrize("failure", [httpx.Response(408), httpx.WriteTimeout("secret")])

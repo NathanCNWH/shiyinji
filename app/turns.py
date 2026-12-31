@@ -8,7 +8,7 @@ import time
 
 import httpx
 
-from . import local_asr, remote_voice, retention
+from . import local_asr, remote_voice, retention, speakers
 from .cloud import CloudError
 
 log = logging.getLogger("diary")
@@ -53,14 +53,19 @@ def _predict(client, raw, start, end, left, right):
     # Model labels only have meaning within a single request. Normalize by
     # appearance so two runs can use different numbers for the same pattern.
     names, turns = {}, []
+    overlapping = False
     for a, b, speaker, overlap in result:
-        if overlap:
-            return []
         a = max(start, start + a - left)
         b = min(end, start + b - left)
         if a < b:
             turns.append((a, b, names.setdefault(speaker, len(names))))
-    return turns
+            overlapping |= overlap
+    return turns, overlapping
+
+
+def _multiple(intervals):
+    """Require two distinct voices with usable duration inside the actual audio."""
+    return len({tag for a, b, tag in intervals if b - a >= 300}) >= 2
 
 
 def _split(client, pcm, base, window, parts):
@@ -77,20 +82,31 @@ def _split(client, pcm, base, window, parts):
         pad = min(250, (_MAX_MS - duration) // 2)
     if pad < 100:
         return None
-    primary = _predict(client, raw, start, end, pad, pad)
-    if not _aligned(parts, primary, start, end):
+    primary, overlap = _predict(client, raw, start, end, pad, pad)
+    if not _multiple(primary):
         return None
-    verify = _predict(client, raw, start, end, 0, 0)
-    if not _aligned(parts, verify, start, end):
+    verify, other_overlap = _predict(client, raw, start, end, 0, 0)
+    if not _multiple(verify):
         return None
+    # There is agreement on multiple voices, even if the words cannot be
+    # assigned safely. Keep the complete text and the original playback range.
+    uncertain = [(start, end, speakers.MULTIPLE, text, None)]
+    if (
+        overlap
+        or other_overlap
+        or not parts
+        or not _aligned(parts, primary, start, end)
+        or not _aligned(parts, verify, start, end)
+    ):
+        return uncertain
     for (a, b, who), (c, d, other) in zip(primary, verify, strict=True):
         if who != other or max(abs(a - c), abs(b - d)) > 160:
-            return None
+            return uncertain
     cuts = (
         [start] + [(x[1] + y[0]) // 2 for x, y in itertools.pairwise(primary)] + [end]
     )
     if "".join(parts) != text:
-        return None
+        return uncertain
     return [
         (cuts[i], cuts[i + 1], "未确认", part, primary[i][2])
         for i, part in enumerate(parts)
@@ -101,9 +117,17 @@ def refine(path, base, windows):
     """Return split proposals keyed by original window index. Never drop a draft."""
     if not enabled():
         return {}
-    candidates = [
-        (i, parts) for i, w in enumerate(windows) if (parts := _clauses(w[3]))
-    ]
+    candidates = []
+    for i, (start, end, _, text) in enumerate(windows):
+        parts = _clauses(text)
+        # Long, unpunctuated speech can contain several voices. It is eligible
+        # for a warning only, never for guessing where to cut the text.
+        if parts or (
+            end - start >= 3000
+            and not retention.filler(text)
+            and not retention.placeholder(text)
+        ):
+            candidates.append((i, parts))
     if not candidates:
         return {}
     decisions = {}

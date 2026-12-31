@@ -322,7 +322,7 @@ def _model_rows(rows, aliases):
     items = []
     for r in rows:
         speaker = r["speaker"]
-        if speaker not in ("未确认", "待确认", "未知", ""):
+        if speaker not in ("未确认", "待确认", "未知", "", speakers.MULTIPLE):
             speaker = alias(speaker)
         role = r.get("member_role")
         if r.get("member_id") and role and role in members.ROLES:

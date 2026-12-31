@@ -80,7 +80,7 @@ def test_queue_persists_distinct_short_speakers_after_restart(store, on):
     ],
 )
 def test_failed_or_ambiguous_model_never_drops_draft(store, on, result, caplog):
-    on.side_effect = [result]
+    on.side_effect = [result, []]
     assert jobs.run_one(store)
     assert values(store, "SELECT text FROM lines") == [TEXT]
     assert values(store, "SELECT state FROM recordings") == ["ready"]
@@ -132,11 +132,15 @@ def test_speaker_client_formats_pcm_and_exposes_only_times_and_labels():
     def upstream(req):
         assert req.url.path == "/v1/audio/diarization"
         assert req.headers["content-type"] == "audio/wav"
+        assert req.headers.get_list("X-Diarization-Config") == [
+            remote_voice.DIARIZATION_CONFIG
+        ]
         with wave.open(io.BytesIO(req.content), "rb") as reader:
             assert reader.getparams()[:3] == (1, 2, 16000)
             assert reader.readframes(16000) == pcm
         return httpx.Response(
             200,
+            headers={"X-Diarization-Config": req.headers["X-Diarization-Config"]},
             json={
                 "duration_ms": 1000,
                 "segments": [
@@ -181,7 +185,13 @@ def test_speaker_client_formats_pcm_and_exposes_only_times_and_labels():
 )
 def test_invalid_reply_is_not_asr_failure(payload):
     before = remote_voice._retry_at
-    transport = httpx.MockTransport(lambda req: httpx.Response(200, json=payload))
+    transport = httpx.MockTransport(
+        lambda req: httpx.Response(
+            200,
+            headers={"X-Diarization-Config": req.headers["X-Diarization-Config"]},
+            json=payload,
+        )
+    )
     with (
         httpx.Client(base_url="http://test", transport=transport) as client,
         pytest.raises(ValueError),

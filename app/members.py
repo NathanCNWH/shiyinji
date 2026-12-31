@@ -339,7 +339,7 @@ def _confirmed(body):
 def _candidate(db, lid, mid):
     _member(db, mid)
     row = db.execute(
-        """SELECT l.id,l.clip,l.start_ms,l.end_ms,c.start_ms AS clip_start_ms,
+        """SELECT l.id,l.clip,l.speaker,l.start_ms,l.end_ms,c.start_ms AS clip_start_ms,
                   c.end_ms AS clip_end_ms, f.signature,f.voiced_ms,f.embedding,s.member_id
            FROM lines l JOIN clips c ON l.clip=c.id
            LEFT JOIN speaker_features f ON f.line_id=l.id
@@ -349,6 +349,8 @@ def _candidate(db, lid, mid):
     ).fetchone()
     if row is None:
         raise HTTPException(404, "找不到已完成转写的这句录音。")
+    if row["speaker"] == speakers.MULTIPLE:
+        raise HTTPException(409, "这句检测到多人说话，请选择清晰的单人录音作为声纹样本。")
     if (
         row["member_id"] is None
         and db.execute(

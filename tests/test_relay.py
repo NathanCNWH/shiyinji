@@ -135,6 +135,11 @@ ASR_HEAD = {"Authorization": "Bearer " + ASR["asr_access_key"]}
 FIELDS = {"model": "stt-qwen3-asr-600m-int8", "language": "zh"}
 ROUTE = "/v1/audio/transcriptions"
 HEALTH = "/v1/audio/health"
+TURN_HEADER = "X-Diarization-Config"
+TURN_CONFIG = (
+    '{"window_shift_ratio":0.18,"threshold":0.35,"min_duration_on":0.14,'
+    '"min_duration_off":0.12,"num_clusters":-1}'
+)
 
 
 def wav(frames=4000, rate=16000, channels=1, width=2):
@@ -152,14 +157,25 @@ def never(_):
 def test_diarization_is_audio_only_and_preserves_bounds():
     path = "/v1/audio/diarization"
     audio = wav()
-    header = {**ASR_HEAD, "Content-Type": "audio/wav"}
+    header = {
+        **ASR_HEAD,
+        "Content-Type": "audio/wav",
+        TURN_HEADER: TURN_CONFIG,
+        "X-Other": "discard",
+    }
     turn = {"start_ms": 5, "end_ms": 230, "speaker": 1, "overlap": False}
 
     def upstream(req):
         assert str(req.url) == ASR["asr_origin"] + "/audio/diarization"
         assert req.headers["authorization"] == "Bearer " + ASR["asr_service_key"]
         assert req.headers["content-type"] == "audio/wav" and req.content == audio
-        return httpx.Response(200, json={"duration_ms": 250, "segments": [{**turn, "name": "private"}]})
+        assert req.headers.get_list(TURN_HEADER) == [TURN_CONFIG]
+        assert "X-Other" not in req.headers
+        return httpx.Response(
+            200,
+            headers={TURN_HEADER: TURN_CONFIG, "X-Other": "discard"},
+            json={"duration_ms": 250, "segments": [{**turn, "name": "private"}]},
+        )
 
     with client(upstream, **ASR) as c:
         assert c.post(path, headers=HEAD, content=audio).status_code == 401
@@ -169,8 +185,39 @@ def test_diarization_is_audio_only_and_preserves_bounds():
         result = c.post(path, headers=header, content=audio)
         assert result.json() == {"duration_ms": 250, "segments": [turn]}
         assert result.headers["cache-control"] == "no-store"
+        assert result.headers.get_list(TURN_HEADER) == [TURN_CONFIG]
+        assert "X-Other" not in result.headers
         turn["end_ms"] = 300
         assert c.post(path, headers=header, content=audio).status_code == 502
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        [],
+        [(TURN_HEADER, TURN_CONFIG), (TURN_HEADER.lower(), TURN_CONFIG)],
+        [(TURN_HEADER, TURN_CONFIG.replace("0.35", "0.50"))],
+        [(TURN_HEADER, json.dumps(json.loads(TURN_CONFIG)))],
+        [(TURN_HEADER, TURN_CONFIG.replace("0.18", "0.180"))],
+        [(TURN_HEADER, TURN_CONFIG + "," + TURN_CONFIG)],
+    ],
+)
+def test_diarization_requires_one_exact_config_and_upstream_echo(invalid):
+    path = "/v1/audio/diarization"
+    headers = [*ASR_HEAD.items(), ("Content-Type", "audio/wav")]
+    with client(never, **ASR) as c:
+        result = c.post(path, headers=headers + invalid, content=wav())
+        assert result.status_code == 400
+        assert TURN_HEADER not in result.headers
+
+    def bad_reply(req):
+        assert req.headers.get_list(TURN_HEADER) == [TURN_CONFIG]
+        return httpx.Response(200, headers=invalid, json={"duration_ms": 250, "segments": []})
+
+    with client(bad_reply, **ASR) as c:
+        result = c.post(path, headers=[*headers, (TURN_HEADER, TURN_CONFIG)], content=wav())
+        assert result.status_code == 502
+        assert TURN_HEADER not in result.headers and "segments" not in result.json()
 
 
 def test_audio_health_and_auth_isolated_from_chat():
