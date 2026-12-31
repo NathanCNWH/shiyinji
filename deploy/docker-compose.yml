@@ -1,6 +1,6 @@
 services:
   diary:
-    image: shiyinji:0.15.1
+    image: shiyinji:0.16.0
     build:
       context: ..
       dockerfile: Dockerfile

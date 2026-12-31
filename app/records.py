@@ -7,7 +7,7 @@ from datetime import date, datetime
 
 from fastapi import HTTPException, Query
 
-from . import diary_ext, local_asr, member_backfill, retention, review, speakers
+from . import diary_ext, local_asr, member_backfill, rerun, retention, review, speakers
 from .store import TZ, bounds, now, providers
 
 _VISIBLE = """
@@ -92,6 +92,8 @@ def _status(db, day):
     ).fetchone()
     backfill = member_backfill.status(db)
     busy = busy or backfill["state"] in ("queued", "running")
+    rerun_job = rerun.status(db, day)
+    busy = busy or rerun_job["state"] in ("queued", "running")
     failed = []
     if any(r[0] == "rec" and r[1] == "error" for r in activity):
         failed = [
@@ -111,6 +113,7 @@ def _status(db, day):
         [tuple(r) for r in activity],
         tuple(counters),
         backfill["revision"],
+        rerun_job["revision"],
         failed,
     )
     return {
@@ -118,6 +121,7 @@ def _status(db, day):
         "daily": daily,
         "busy": busy,
         "backfill": backfill,
+        "rerun": rerun_job,
         "voice_route": local_asr.route(),
         "voice_compute": voice,
         "revision": hashlib.sha256(repr(signature).encode()).hexdigest()[:20],

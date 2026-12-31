@@ -1358,3 +1358,40 @@ test("offline privacy notice does not claim forwarding", () => {
   assert.match(js("recordingNotice()"),/离线初转/);
   assert.doesNotMatch(js("recordingNotice()"),/转发给/);
 });
+
+test("day audio rerun is separate from naming and requires the displayed date",async()=>{
+  const {u,ctx,day,js}=page();
+  const invoke=(action,id=day.day)=>{
+    const button={dataset:{do:action,id},hasAttribute:()=>false};
+    u.reader.onclick({target:{closest:()=>button},stopPropagation(){}});
+  };
+  const idle={available:true,day:day.day,state:"idle",processed:0,total:0,failed:0};
+  day.rerun=idle;
+  const calls=[];
+  ctx.fetch=async(path,opts)=>{
+    assert.equal(opts.method,"POST");
+    assert.equal(opts.headers["X-Diary"],"1");
+    calls.push([path,JSON.parse(opts.body)]);
+    return {ok:true,json:async()=>({ok:true,rerun:{...idle,state:"queued",total:6,splits:0,multiple:0}})};
+  };
+  js("load=async()=>true");
+  invoke("rerun");
+  assert.equal(u["reader-title"].textContent,"重跑当天录音");
+  assert.match(u["reader-options"].innerHTML,/2026-12-29/);
+  assert.match(u["reader-options"].innerHTML,/不重新转文字/);
+  assert.deepEqual(calls,[]);
+  invoke("rerunStart","2026-12-28");
+  assert.deepEqual(calls,[]);
+  invoke("rerunStart");
+  invoke("rerunStart");
+  await new Promise(setImmediate);
+  assert.deepEqual(calls,[["/api/day/2026-12-29/rerun",{confirm:true}]]);
+  assert.match(u["reader-options"].innerHTML,/0\/6 个片段/);
+  assert.match(u["reader-options"].innerHTML,/progress/);
+  day.rerun={...idle,state:"error",failed:1,processed:6,total:6,splits:2,multiple:3,matched:7,added:2,skipped:1,protected:2};
+  invoke("rerun-retry");
+  assert.match(u["reader-options"].innerHTML,/仅重试 1 个失败片段/);
+  invoke("rerunRetry");
+  await new Promise(setImmediate);
+  assert.deepEqual(calls.at(-1),["/api/day/2026-12-29/rerun",{confirm:true,retry:true}]);
+});

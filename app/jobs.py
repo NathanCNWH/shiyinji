@@ -17,6 +17,7 @@ from . import (
     member_backfill,
     members,
     remote_voice,
+    rerun,
     retention,
     review,
     speakers,
@@ -460,7 +461,7 @@ def run_one(store, lane="all"):
         return True
     if lane == "review":
         # Yield to explicit requests and new matches after every bounded page.
-        return member_backfill.run_batch(store)
+        return member_backfill.run_batch(store) or rerun.run_one(store)
     rec = daily = None
     with store.db() as db:
         if lane in ("voice", "all"):
@@ -471,14 +472,16 @@ def run_one(store, lane="all"):
             daily = db.execute(
                 "SELECT day FROM daily WHERE state='queued' ORDER BY day LIMIT 1"
             ).fetchone()
-        if not rec and not daily and (lane != "all" or not member_backfill.pending(db)):
+        if not rec and not daily and (
+            lane != "all" or not (member_backfill.pending(db) or rerun.pending(db))
+        ):
             return False
     if rec and remote_voice.enabled() and not remote_voice.ready():
         # Leave the original in the inbox; no decoding, writes or fallback.
         # A blocked voice queue must still allow highlights for existing text.
         rec = None
     if not rec and not daily:
-        return lane == "all" and member_backfill.run_batch(store)
+        return lane == "all" and (member_backfill.run_batch(store) or rerun.run_one(store))
     error = ""
     try:
         if rec:

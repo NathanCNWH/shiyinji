@@ -40,6 +40,7 @@ public class MobileApiLoopback {
   final CountDownLatch blocked=new CountDownLatch(1),unblock=new CountDownLatch(1);
   final CountDownLatch reading=new CountDownLatch(1),releaseAudio=new CountDownLatch(1);
   final AtomicInteger retries=new AtomicInteger();
+  final AtomicInteger reruns=new AtomicInteger();
   volatile String audioPath;
   volatile Throwable fault;
   Backend(String c)throws Exception{
@@ -84,6 +85,13 @@ public class MobileApiLoopback {
       uploads.incrementAndGet();
       JSONObject row=new JSONObject(post);
       check("早上好，家人！".equals(row.getString("text"))&&row.getInt("version")==5,"POST body");break;
+     case "day/2026-12-30/rerun":
+      check("POST".equals(e.getRequestMethod()),"rerun method");
+      boolean retry=reruns.incrementAndGet()==2;
+      JSONObject run=new JSONObject(post);
+      check(run.length()==(retry?2:1)&&Boolean.TRUE.equals(run.get("confirm")),"confirm selected day");
+      check(retry?Boolean.TRUE.equals(run.get("retry")):!run.has("retry"),"explicit retries only");
+      body="{\"ok\":true,\"existing\":false,\"rerun\":{\"available\":true,\"state\":\"queued\",\"day\":\"2026-12-30\"}}";break;
      case "invalid-json":body="{";break;
      case "unauthorized":status=401;body="{}";break;
      case "conflict":status=409;gzip=true;body="{\"detail\":\"版本过期\"}";break;
@@ -189,6 +197,13 @@ public class MobileApiLoopback {
      Reply posted=new Reply();
      m.post("line/45/text",MobileApi.obj("text","早上好，家人！","version",5),posted::accept,posted::fail);
      dispatch();check(posted.successes==1&&old.uploads.get()==1,"POST once");ok("Bearer, X-Diary, exact URL and UTF-8 POST body");
+     for(boolean retry:new boolean[]{false,true}){
+      Reply run=new Reply();
+      m.post(DiaryRecords.Rerun.path(java.time.LocalDate.of(2026,12,30)),
+             DiaryRecords.Rerun.request(retry),run::accept,run::fail);
+      dispatch();check(run.successes==1&&DiaryRecords.Rerun.active(run.data.getJSONObject("rerun")),"daily rerun request");
+     }
+     check(old.reruns.get()==2,"no duplicate rerun");ok("paired selected-day rerun and explicit failure retry");
      get(m,"conflict").isError("版本过期");get(m,"obsolete").isError("升级");get(m,"unauthorized").isError("配对");
      get(m,"invalid-json").isError("无法读取");
      ok("compressed 409, unpaired 401, older 404, malformed JSON");

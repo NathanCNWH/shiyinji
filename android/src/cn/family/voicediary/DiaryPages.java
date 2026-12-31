@@ -16,6 +16,7 @@ import android.widget.BaseAdapter;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ListView;
+import android.widget.ProgressBar;
 import android.widget.TextView;
 
 import org.json.JSONArray;
@@ -31,6 +32,7 @@ import java.util.Locale;
 
 import cn.family.voicediary.DiaryRecords.Segment;
 import cn.family.voicediary.DiaryRecords.Backfill;
+import cn.family.voicediary.DiaryRecords.Rerun;
 import cn.family.voicediary.DiaryRecords.Kind;
 import cn.family.voicediary.DiaryRecords.Slice;
 
@@ -42,6 +44,8 @@ final class DiaryPages extends DiaryWidgets {
     private int page=-1, visit, request;
     private LocalDate day, today;
     private JSONObject current;
+    // Keep live progress separate from prefetched timeline pages.
+    private JSONObject rerunJob;
     private boolean favorites, background, hasLines, legacy, detailLoading, scrolling;
     private Kind kind=Kind.RECORDS;
     private int offset, previousOffset, detailRequest;
@@ -125,7 +129,7 @@ final class DiaryPages extends DiaryWidgets {
         dismissAll();
         editingLine=-1;
         pending.clear();
-        clearDetail();records=null;byStory.clear();stories.clear();storyPositions.clear();current=null;
+        clearDetail();records=null;byStory.clear();stories.clear();storyPositions.clear();current=null;rerunJob=null;
         visible.clear();allLabel=null;allIcon=null;locatedLine=-1;
         root=header=section=undoBar=search=footer=null;
         list=null;rows=null;filter=null;ribbon=null;endButton=null;
@@ -210,6 +214,14 @@ final class DiaryPages extends DiaryWidgets {
             toolRow(s.box,Icon.CALENDAR,"整理时间与高光样式","设置",INK,()->{s.dismiss();a.tab(3);});
         }else{
             toolRow(s.box,Icon.PEN,"记录显示","",INK,()->{s.dismiss();a.settings.displaySettings(this::applyDisplay);});
+            if(kind==Kind.RECORDS&&rerunJob!=null&&day!=null){
+                LocalDate selected=day;
+                LinearLayout rerun=toolRow(s.box,Icon.WAVE,"重跑当天录音",monthDay(selected),GREEN,
+                        ()->{s.dismiss();rerunSheet(selected);});
+                boolean available=rerunJob.optBoolean("available");
+                enabled(rerun,available||Rerun.active(rerunJob));
+                if(!available&&!Rerun.active(rerunJob))note(s.box,"当前服务器未启用说话人分段。");
+            }
             toolRow(s.box,Icon.PEOPLE,"重新识别当天讲话人",monthDay(day),GREEN,()->{s.dismiss();confirmRematch(day,this::reload);});
             JSONObject job=current.optJSONObject("backfill");
             if(job!=null&&!"idle".equals(job.optString("state"))){
@@ -224,6 +236,69 @@ final class DiaryPages extends DiaryWidgets {
         }
         toolRow(s.box,Icon.PEOPLE,"家庭成员与声音样本","",INK,()->{s.dismiss();a.settings.enroll(null,this::reload);});
         s.open();
+    }
+
+    private void rerunSheet(LocalDate selected){
+        if(!selected.equals(day)||rerunJob==null)return;
+        Sheet sheet=new Sheet("重跑当天录音");
+        String path=Rerun.path(selected);
+        TextView state=add(sheet.box,label("",16,INK,true));
+        pad(state,0,10,0,4);
+        ProgressBar progress=put(sheet.box,new ProgressBar(a,null,android.R.attr.progressBarStyleHorizontal),FILL,12);
+        TextView report=note(sheet.box,"");
+        TextView info=note(sheet.box,"");
+        TextView submit=button(sheet.box,"",()->{});
+        sheet.refreshed=()->{
+            if(!selected.equals(day)){sheet.dismiss();return;}
+            JSONObject job=rerunJob;
+            boolean active=Rerun.active(job),posting=pending.contains(path);
+            boolean retry=Rerun.retry(job,selected);
+            String headline=Rerun.status(job);
+            state.setText(headline.isEmpty()?selected.toString():headline);
+            progress.setVisibility(active?View.VISIBLE:View.GONE);
+            if(active){
+                progress.setIndeterminate(job.optInt("total")<=0);
+                progress.setMax(Math.max(1,job.optInt("total")));
+                progress.setProgress(job.optInt("processed"));
+            }
+            String detail=Rerun.summary(job);
+            report.setText(detail);report.setVisibility(detail.isEmpty()?View.GONE:View.VISIBLE);
+            if(active){
+                info.setText(selected.toString().equals(job.optString("day"))
+                        ?"可关闭此面板，稍后回到这里查看结果。"
+                        :"另一天的任务正在运行，请等它完成后再重跑 "+selected+" 的录音。");
+            }else if(!Rerun.canStart(job,selected)){
+                info.setText("当前无法重跑，请刷新记录或检查服务器设置。");
+            }else{
+                info.setText((retry?"仅处理当天失败的录音片段。":"将处理所选日期的全部可用录音，与当前筛选无关。")
+                        +"\n服务器会将音频片段送到已配置的说话人模型，只重新分句和匹配讲话人。保留原文、录音和人工修改，跳过已隐藏和回收站内容。");
+            }
+            submit.setVisibility(active?View.GONE:View.VISIBLE);
+            submit.setText(posting?"正在提交…":retry?"确认重试失败片段":"确认重跑 "+monthDay(selected));
+            enabled(submit,!posting&&Rerun.canStart(job,selected));
+            submit.setOnClickListener(v->{
+                if(!selected.equals(day)||job!=rerunJob||!Rerun.canStart(job,selected)||!pending.add(path))return;
+                int epoch=visit;
+                sheet.refreshed.run();
+                a.api.post(path,Rerun.request(retry),reply->{
+                    if(epoch!=visit)return;
+                    pending.remove(path);
+                    if(!selected.equals(day))return;
+                    rerunJob=reply.optBoolean("ok")?reply.optJSONObject("rerun"):null;
+                    refreshSheets();
+                    a.notice(rerunJob==null?"请刷新确认任务状态。":reply.optBoolean("existing")
+                            ?"已有重跑任务在进行中":"已提交重跑任务");
+                    reload();
+                },why->{
+                    if(epoch!=visit)return;
+                    pending.remove(path);
+                    if(!selected.equals(day))return;
+                    rerunJob=null;
+                    refreshSheets();a.notice(why);reload();
+                });
+            });
+        };
+        sheet.refreshed.run();sheet.open();
     }
 
     private void toggleFavorites(){
@@ -437,7 +512,7 @@ final class DiaryPages extends DiaryWidgets {
             today=LocalDate.parse(data.getString("today"));
             legacy=!data.optBoolean("paged")&&!data.has("total");
         }
-        current=data;title();
+        current=data;rerunJob=data.optJSONObject("rerun");title();
     }
     private void refreshSheets(){
         for(Sheet sheet:new ArrayList<>(sheets))
@@ -445,7 +520,7 @@ final class DiaryPages extends DiaryWidgets {
     }
     private void schedule(boolean busy){
         root.removeCallbacks(poll);
-        if(busy&&!background){
+        if((busy||Rerun.active(rerunJob))&&!background){
             long ms="waiting".equals(current.optString("voice_compute"))?15000:3500;
             root.postDelayed(poll,ms);
         }
@@ -457,10 +532,14 @@ final class DiaryPages extends DiaryWidgets {
         int ticket=request;
         a.api.get("day/status?day="+day,next->{
             if(ticket!=request||page<0||background)return;
-            if(DiaryRecords.Backfill.finished(current,next)
+            boolean wasRunning=Rerun.active(rerunJob);
+            rerunJob=next.optJSONObject("rerun");
+            refreshSheets();
+            if((wasRunning&&!Rerun.active(rerunJob))||DiaryRecords.Backfill.finished(current,next)
                     ||!current.optString("revision").equals(next.optString("revision"))
                     ||!current.optString("voice_compute").equals(next.optString("voice_compute"))
-                    ||(!next.optBoolean("busy")&&!DiaryRecords.Backfill.active(next.optJSONObject("backfill"))))reload();
+                    ||(!next.optBoolean("busy")&&!Rerun.active(rerunJob)
+                        &&!DiaryRecords.Backfill.active(next.optJSONObject("backfill"))))reload();
             else schedule(true);
         },message->{
             if(ticket==request&&page>=0&&!background)root.postDelayed(poll,12000);

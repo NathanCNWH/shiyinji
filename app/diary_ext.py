@@ -36,7 +36,7 @@ GET = re.compile(
 )
 POST = re.compile(
     r"line/[0-9]+/mark|highlight/[a-f0-9]+/remove|refine/clip/[a-f0-9-]+|"
-    r"members/rematch|"
+    r"members/rematch|day/\d{4}-\d\d-\d\d/rerun|"
     r"(?:clip/[a-f0-9-]+/(?:delete|restore)|retry/[a-f0-9]+|handset|preferences|storage(?:/check)?|day/\d{4}-\d\d-\d\d/run|line/[0-9]+/(?:text|speaker|delete|restore)|highlight/[a-f0-9]+/favorite|refine/(?:line/[0-9]+|highlight/[a-f0-9]+)|members(?:/[0-9]+(?:/delete|/samples(?:/[0-9]+/remove)?)?)?|speakers/[a-f0-9-]+)"
 )
 

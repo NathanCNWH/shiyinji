@@ -360,6 +360,16 @@ body.night-reader :is(.paper,.refined-lines,.guide,.pill,.removed-item){backgrou
 
 #reader .websearch{margin:0;font-weight:400}
 #reader #reader-identify {padding:7px 10px;font-size:12px;line-height:1.5;color:var(--accent);background:var(--wash);max-height:76px;overflow:auto}
+#reader .strip .rerunBtn,#reader-options .rerunBtn{display:inline-flex;flex-shrink:0;align-items:center;gap:5px;padding:5px 8px;color:var(--accent);background:var(--wash);border-radius:8px;white-space:nowrap}
+#reader .rerunProgress,#reader-panel .rerunProgress{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;background:var(--wash);color:var(--accent);padding:8px 10px;font-size:13px;line-height:1.5;border-radius:8px}
+.rerunProgress progress{accent-color:var(--accent);flex:1;min-width:72px;max-width:200px;height:6px}
+.rerunProgress button{font:inherit;text-decoration:underline;color:inherit}
+#reader-panel .rerunConfirm p{font-size:14px;line-height:1.65;margin:12px 0}
+#reader-panel .rerunConfirm .reader-options-row{justify-content:flex-end}
+#reader-panel .rerunConfirm .primary{background:var(--accent);color:white}
+@media(min-width:800px) and (max-width:1010px),(min-width:1120px) and (max-width:1390px){
+ #reader .strip:has(.rerunBtn) .speakerRail button[data-number="4"],#reader .strip:has(.rerunBtn) .speakerRail button[data-number="3"]{display:none}
+}
 #reader .utter .speakerName b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #reader .utter.starline .words{font-weight:610}
 #reader #companion .story .dialogue-preview p span{min-width:0}

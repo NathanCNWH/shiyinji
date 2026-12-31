@@ -30,6 +30,7 @@ from . import (
     members,
     playback,
     records,
+    rerun,
     retention,
     review,
     speakers,
@@ -155,7 +156,7 @@ def application(root=None, worker=True):
         return JSONResponse(
             {
                 "status": "ok" if ff else "missing_ffmpeg",
-                "version": "0.15.1",
+                "version": "0.16.0",
                 "speaker_turns": turns.enabled(),
                 "voice_route": local_asr.route(),
                 "voice_compute": local_asr.status(),
@@ -488,6 +489,7 @@ def application(root=None, worker=True):
         }
 
     records.install(app, store)
+    rerun.install(app, store)
     devices.install(app, store, lock, ingest)
     compare.install(app, store)
     members.install(app, store)

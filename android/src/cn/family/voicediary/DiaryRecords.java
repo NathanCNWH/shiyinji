@@ -6,6 +6,7 @@ import org.json.JSONObject;
 import java.io.UnsupportedEncodingException;
 import java.net.URLEncoder;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -260,7 +261,8 @@ final class DiaryRecords {
         Page(JSONObject data, Kind kind, int offset, String query, String clip, long line) {
             raw = data;
             paged = data.optBoolean("paged") || data.has("offset") && data.has("total");
-            boolean active = data.optBoolean("busy") || Backfill.active(data.optJSONObject("backfill"));
+            boolean active = data.optBoolean("busy") || Backfill.active(data.optJSONObject("backfill"))
+                    || Rerun.active(data.optJSONObject("rerun"));
             if (paged) {
                 slice = new Slice(data, PAGE);
                 selected = data.isNull("target_clip") ? null : data.optString("target_clip");
@@ -328,6 +330,64 @@ final class DiaryRecords {
     static boolean reviewing(JSONObject item) {
         JSONObject review = item.optJSONObject("refine");
         return review != null && running(review.optString("state"));
+    }
+
+    /** A day run is separate from the family-only rematch and daily highlights. */
+    static final class Rerun {
+        static String path(LocalDate selected) {
+            if (selected == null) throw new IllegalArgumentException("请选择录音日期");
+            return "day/" + selected + "/rerun";
+        }
+
+        static JSONObject request(boolean retry) {
+            HashMap<String, Boolean> fields = new HashMap<>();
+            fields.put("confirm", true);
+            if (retry) fields.put("retry", true);
+            return new JSONObject(fields);
+        }
+
+        static boolean active(JSONObject job) {
+            return job != null && ("queued".equals(job.optString("state"))
+                    || "running".equals(job.optString("state")));
+        }
+
+        static boolean canStart(JSONObject job, LocalDate day) {
+            if (day == null || job == null || !Boolean.TRUE.equals(job.opt("available"))) return false;
+            String state = job.optString("state");
+            return "idle".equals(state) || (day.toString().equals(job.optString("day"))
+                    && ("done".equals(state) || "error".equals(state)));
+        }
+
+        static boolean retry(JSONObject job, LocalDate day) {
+            return canStart(job, day) && !"idle".equals(job.optString("state"))
+                    && job.optInt("failed") > 0;
+        }
+
+        static String status(JSONObject job) {
+            if (job == null) return "";
+            String state = job.optString("state");
+            if ("idle".equals(state)) return "";
+            String title;
+            switch (state) {
+                case "queued": title = "排队中"; break;
+                case "running": title = "重跑中"; break;
+                case "done": title = job.optInt("failed") > 0 ? "部分失败" : "已完成"; break;
+                case "error": title = "未完成"; break;
+                default: return "";
+            }
+            return job.optString("day") + " · " + title;
+        }
+
+        static String summary(JSONObject job) {
+            if (status(job).isEmpty()) return "";
+            if ("queued".equals(job.optString("state")) && job.optInt("total") == 0)
+                return "正在统计当天录音片段";
+            String progress = "已处理 " + job.optInt("processed") + " / " + job.optInt("total") + " 个片段";
+            if (job.optInt("failed") > 0) progress += " · 失败 " + job.optInt("failed") + " 个";
+            return progress + "\n已拆分 " + job.optInt("splits") + " 句 · 新增 " + job.optInt("added") + " 句"
+                    + "\n已匹配 " + job.optInt("matched") + " 句 · 多人待确认 " + job.optInt("multiple") + " 句"
+                    + "\n已保护 " + job.optInt("protected") + " 句 · 已跳过 " + job.optInt("skipped") + " 个片段";
+        }
     }
 
     /** All history counters come from the server, never from a single page of clips. */
@@ -445,7 +505,8 @@ final class DiaryRecords {
             if (data.has("day")) items.removeIf(h -> h.has("active")
                     && !h.optBoolean("active") && h.optInt("active") != 1);
             Collections.sort(items, (l,r) -> Long.compare(r.optLong("start_ms"), l.optLong("start_ms")));
-            boolean waiting = data.optBoolean("busy") || Backfill.active(data.optJSONObject("backfill"));
+            boolean waiting = data.optBoolean("busy") || Backfill.active(data.optJSONObject("backfill"))
+                    || Rerun.active(data.optJSONObject("rerun"));
             for (JSONObject h : items) {
                 byId.put(h.optString("id"), h);
                 waiting |= reviewing(h);

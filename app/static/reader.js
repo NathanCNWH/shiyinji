@@ -172,7 +172,7 @@ const reader = (() => {
     const summary=[(data.recording_count||0)+" 段录音",dur(data.duration_ms||0), (data.highlight_count||0)+" 条高光"].join(" · ");
     openPanel("日记选项",`<small>${text(data.day)} · ${text(summary)}</small>
       <div class="reader-options-row">${choice("选择日期","calendar")}${choice("今天","date",data.today)}${choice("刷新","refresh")}</div>
-      ${filters?`<div class="reader-options-row">${choice("筛选讲话人","filters")}${choice("重识别当天","tool","identify-day")}${choice("只看标记与高光","starred")}</div>`:""}
+      ${filters?`<div class="reader-options-row">${choice("筛选讲话人","filters")}${choice("只匹配讲话人","tool","identify-day")}${rerunButton()}${choice("只看标记与高光","starred")}</div>`:""}
       ${history?choice(favoriteDay?"所有日期收藏":"只看当天收藏","favorite-day"):""}
       ${tab==="cards"?arrange():""}
       <small>${text(recapTime())} · 北京时间</small>
@@ -199,6 +199,59 @@ const reader = (() => {
     openPanel("筛选记录",`<div class="reader-options-row">${["",...list].map((name,i)=>choice(name||"所有人","person",name,data.filters.speaker===name?"primary":"")).join("")}</div>
       ${choice(data.filters.starred?"查看全部原话":"只看高光和手动标记","starred")}${choice("清除筛选","reset")}`);
   }
+  let rerunPosting=false;
+  function rerunActive(job){
+    return job && ["queued","running"].includes(job.state);
+  }
+  function rerunButton(){
+    const job=data.rerun;
+    if(!job?.available&&!rerunActive(job)&&!job?.failed)return "";
+    return `<button class="rerunBtn" ${cmd("rerun",data.day)} title="重跑当天录音">${ico("wave")}${rerunActive(job)?"查看重跑进度":"重跑当天录音"}</button>`;
+  }
+  function rerunProgress(job,allowRetry=true){
+    if(!job||job.state==="idle")return "";
+    const running=rerunActive(job);
+    const date=job.day===data.day?"":text(job.day)+" · ";
+    const title=running?"重跑中":job.failed?"重跑结束":"重跑完成";
+    const summary=`${date}${title} ${job.processed}/${job.total} 个片段 · 已拆 ${job.splits} 条 · 新标多人 ${job.multiple} 条`;
+    return `<div class="rerunProgress" role="status"><span>${summary}${job.failed?" · 失败 "+job.failed+" 段":""}</span>
+      ${running?`<progress aria-label="当天录音重跑进度" value="${job.processed}" max="${job.total}"></progress>`:
+        `<span>新增 ${job.added} 句 · 匹配成员 ${job.matched} 句 · 保护 ${job.protected} 句 · 跳过 ${job.skipped} 个片段</span>`}
+      ${allowRetry&&!running&&job.failed&&job.available?choice("重试失败片段","rerun-retry",job.day):""}</div>`;
+  }
+  function rerunDialog(day,retry){
+    const job=data.rerun;
+    if(!job||day!==data.day)return;
+    if(rerunActive(job)){
+      openPanel("重跑进度",rerunProgress(job)+"<p>可关闭窗口，任务会在后台继续。</p>","rerun-status");
+      return;
+    }
+    if(!job.available)return toast("当前服务器未启用说话人分段。");
+    if(retry&&!job.failed)return toast("当前没有待重试的录音。");
+    const title=retry?"重试失败片段":"重跑当天录音";
+    const scope=retry?`仅重试 ${job.failed} 个失败片段`:"处理当天全部可用录音，不受当前筛选影响";
+    openPanel(title,`<div class="rerunConfirm">
+      <strong>${text(day)} · 北京时间</strong>
+      <p>${scope}。按最新参数重新分句并匹配讲话人，无法确定边界的多人对话会保留整句。</p>
+      <p>不重新转文字，不改变原音。跳过隐藏、回收站、已校对及受保护的记录。关闭页面后继续处理。</p>
+      ${job.state==="done"||job.failed?rerunProgress(job,!retry):""}
+      <div class="reader-options-row"><button data-close>取消</button>${choice(retry?"确认重试":"确认重跑",retry?"rerunRetry":"rerunStart",day,"primary")}</div>
+    </div>`,"rerun-confirm");
+  }
+  async function submitRerun(day,retry){
+    if(rerunPosting||day!==data.day||rerunActive(data.rerun))return;
+    rerunPosting=true;
+    try{
+      const result=await api("day/"+day+"/rerun",retry?{confirm:true,retry:true}:{confirm:true});
+      if(!data||data.day!==day)return;
+      data.rerun=result.rerun;
+      data.busy=true;
+      records.schedule();
+      toast(result.existing?"这一天已经在重跑。":"已提交，任务会在后台继续。");
+      if(!panel.open)rerunDialog(day,false);
+      await load(day,{quiet:true,refresh:true});
+    }finally{rerunPosting=false;}
+  }
   function speakerStrip(){
     const f=data.filters;
     const rematch=familyEnabled()?`<button class="rematchBtn" ${cmd("tool","identify-day")} aria-label="重识别当天讲话人">${ico("sync")}重识别</button>`:"";
@@ -209,7 +262,7 @@ const reader = (() => {
       `<span class="vsep"></span><button class="whoFilter" ${cmd("filters")}><span>${text(f.speaker||"讲话人")}</span>${ico("down")}</button>`;
     return `<div class="strip"><button ${cmd("sort")}>${ico("sort")}<strong>${f.order==="asc"?"从早到晚":"从晚到早"}</strong></button>
       ${filters}${f.starred?choice("高光 ×","starred","","picked"):""}
-      <span class="grow"></span>${wide.matches?rematch:""}
+      <span class="grow"></span>${wide.matches?rematch+rerunButton():""}
       ${ib("bottom","直达底部","bottom","","bottomBtn")}</div>`;
   }
   function ruler(){
@@ -277,7 +330,11 @@ const reader = (() => {
     top.innerHTML=`<div class="readerbar">${!wide.matches&&searchOpen?ib("back","退出搜索","closeSearch")+search:
       left+'<div class="grow"></div>'+(showSearch?(wide.matches?search:ib("search","搜索当天记录","search")):tab==="cards"&&wide.matches?arrange():"")}
       ${ib("more","更多选项","more")}</div>${sortBar}
-      <div id="body-note" hidden></div><div id="reader-identify" hidden></div>`;
+      <div id="body-note" hidden></div><div id="reader-identify" hidden></div>
+      ${tab==="clips"&&data.rerun&&(rerunActive(data.rerun)||data.rerun.failed)?rerunProgress(data.rerun):""}`;
+    if(panel.open&&panel.dataset.kind==="rerun-status"){
+      options.innerHTML=rerunProgress(data.rerun)+(rerunActive(data.rerun)?"<p>可关闭窗口，任务会在后台继续。</p>":"");
+    }
     vp.setAttribute("aria-label",title||(tabs?"高光":"对话记录"));
     const input=$("#desktopQuery");
     if(input){
@@ -685,6 +742,10 @@ const reader = (() => {
       case "step":return changeDate(new Date(Date.parse(data.day)+Number(id)*86400000).toISOString().slice(0,10));
       case "calendar":return calendarSheet();
       case "more":return more();
+      case "rerun":return rerunDialog(id,false);
+      case "rerun-retry":return rerunDialog(id,true);
+      case "rerunStart":return submitRerun(id,false);
+      case "rerunRetry":return submitRerun(id,true);
       case "tool":return document.getElementById(id)?.click();
       case "filters":return filters();
       case "person":return load(data.day,{speaker:id,offset:0});
@@ -803,7 +864,7 @@ const reader = (() => {
     if(a.readerRetry){timeline.retry(Number(a.readerRetry));return;}
     if(!a.do)return;
     e.stopPropagation();
-    if(["favorite","removeStory","arrange"].includes(a.do))button.disabled=true;
+    if(["favorite","removeStory","arrange","rerunStart","rerunRetry"].includes(a.do))button.disabled=true;
     action(button).catch(say).finally(()=>{button.disabled=false;});
   }
   root.onclick=click;

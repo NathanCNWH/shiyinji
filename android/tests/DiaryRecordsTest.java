@@ -5,6 +5,8 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.time.Instant;
+import java.time.LocalDate;
+import cn.family.voicediary.DiaryRecords.Rerun;
 
 /** Offline fixtures exercise the same selection and path logic used by DiaryPages. */
 public final class DiaryRecordsTest {
@@ -214,11 +216,50 @@ public final class DiaryRecordsTest {
         System.out.println("PASS backfill progress, skip reasons and active-to-finished refresh");
     }
 
+    private static void rerun() throws Exception {
+        LocalDate day=LocalDate.of(2026,12,30);
+        check("day/2026-12-30/rerun".equals(Rerun.path(day)),"uses selected day");
+        JSONObject first=Rerun.request(false),retry=Rerun.request(true);
+        check(first.length()==1&&Boolean.TRUE.equals(first.get("confirm")),"confirmed date rerun");
+        check(retry.length()==2&&retry.getBoolean("confirm")&&Boolean.TRUE.equals(retry.get("retry")),"retry failure only");
+        check(!Rerun.canStart(null,day)&&!Rerun.active(null),"legacy server");
+        JSONObject job=new JSONObject().put("state","idle").put("available",false);
+        check(!Rerun.canStart(job,day),"unavailable model");
+        job.put("available",true);
+        check(Rerun.canStart(job,day)&&!Rerun.canStart(job,null),"require selected date");
+        System.out.println("PASS selected day, explicit rerun and failure retry, legacy and disabled server");
+        job.put("state","queued").put("day",day.toString());
+        check(Rerun.active(job)&&!Rerun.canStart(job,day),"duplicate queued request");
+        check(Rerun.status(job).contains("2026-12-30")&&Rerun.summary(job).contains("统计"),"queued scope");
+        job.put("state","running").put("processed",4).put("total",8).put("failed",1)
+                .put("splits",3).put("added",5).put("matched",9).put("multiple",10)
+                .put("protected",2).put("skipped",1);
+        check(!Rerun.canStart(job,day.plusDays(1))&&!Rerun.retry(job,day),"another date in progress");
+        String text=Rerun.summary(job);
+        for(String expected:new String[]{"4 / 8 个片段","失败 1 个","拆分 3 句","新增 5 句","已匹配 9 句",
+                "多人待确认 10 句","保护 2 句","已跳过 1 个片段"})check(text.contains(expected),"missing "+expected);
+        JSONObject current=new JSONObject().put("paged",true).put("rerun",job);
+        check(new DiaryRecords.Page(current,DiaryRecords.Kind.RECORDS,0,"",null,-1).busy
+                &&new DiaryRecords.Stories(current).busy,"poll while original day is active");
+        System.out.println("PASS single active request and clip versus sentence counts");
+        for(String terminal:new String[]{"error","done"}){
+            job.put("state",terminal);
+            check(!Rerun.active(job)&&Rerun.retry(job,day),"retry after "+terminal);
+            check(!Rerun.retry(job,day.plusDays(1)),"failure retry cannot move to another day");
+        }
+        job.put("failed",0);
+        check(Rerun.canStart(job,day)&&!Rerun.retry(job,day)&&Rerun.status(job).contains("已完成"),"no failed clips");
+        job.put("available",false).put("failed",1);
+        check(!Rerun.retry(job,day)&&!Rerun.canStart(job,day),"disabled after task");
+        System.out.println("PASS rerun completion, disabled model, same-day retries only");
+    }
+
     public static void main(String[] args) throws Exception {
         recap();
         assignment();
         multiPart();
         backfill();
+        rerun();
         check("0.9 秒".equals(DiaryRecords.playbackTime(900)), "short line under one second");
         check("0.64 秒".equals(DiaryRecords.playbackTime(640)), "precision under one second");
         check("6.94 秒".equals(DiaryRecords.playbackTime(6940)), "normal sentence");
