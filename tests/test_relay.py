@@ -149,6 +149,30 @@ def never(_):
     raise AssertionError("unexpected upstream request")
 
 
+def test_diarization_is_audio_only_and_preserves_bounds():
+    path = "/v1/audio/diarization"
+    audio = wav()
+    header = {**ASR_HEAD, "Content-Type": "audio/wav"}
+    turn = {"start_ms": 5, "end_ms": 230, "speaker": 1, "overlap": False}
+
+    def upstream(req):
+        assert str(req.url) == ASR["asr_origin"] + "/audio/diarization"
+        assert req.headers["authorization"] == "Bearer " + ASR["asr_service_key"]
+        assert req.headers["content-type"] == "audio/wav" and req.content == audio
+        return httpx.Response(200, json={"duration_ms": 250, "segments": [{**turn, "name": "private"}]})
+
+    with client(upstream, **ASR) as c:
+        assert c.post(path, headers=HEAD, content=audio).status_code == 401
+        assert c.post(path, headers=ASR_HEAD, content=audio).status_code == 415
+        assert c.post(path, headers=header, content=wav(rate=8000)).status_code == 422
+        assert c.post(path, headers=header, content=wav(288001)).status_code == 422
+        result = c.post(path, headers=header, content=audio)
+        assert result.json() == {"duration_ms": 250, "segments": [turn]}
+        assert result.headers["cache-control"] == "no-store"
+        turn["end_ms"] = 300
+        assert c.post(path, headers=header, content=audio).status_code == 502
+
+
 def test_audio_health_and_auth_isolated_from_chat():
     with client(never) as c:
         assert c.get(HEALTH, headers=ASR_HEAD).status_code == 404

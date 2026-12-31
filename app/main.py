@@ -34,6 +34,7 @@ from . import (
     review,
     speakers,
     storage,
+    turns,
 )
 from .store import TZ, Store, bounds, day_of, now, providers
 
@@ -154,7 +155,8 @@ def application(root=None, worker=True):
         return JSONResponse(
             {
                 "status": "ok" if ff else "missing_ffmpeg",
-                "version": "0.14.0",
+                "version": "0.15.0",
+                "speaker_turns": turns.enabled(),
                 "voice_route": local_asr.route(),
                 "voice_compute": local_asr.status(),
             },

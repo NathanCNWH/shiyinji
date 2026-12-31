@@ -20,6 +20,8 @@ from . import (
     retention,
     review,
     speakers,
+    turn_groups,
+    turns,
 )
 from .store import Store, bounds, day_of, now, providers
 
@@ -222,6 +224,11 @@ def process_recording(store, rec, *, defer_speakers=False):
         # Empty and filler-only drafts share the guarded path. A single real
         # answer or a system placeholder keeps the full source recording.
         skip_candidate = all(retention.filler(row[3]) for row in windows)
+        proposals = (
+            {}
+            if skip_candidate
+            else turns.refine(folder / part["clean"], part["start_ms"], windows)
+        )
         with store.db() as db:
             # Serialize only the commit with the recap's last snapshot, never ASR.
             db.execute("BEGIN IMMEDIATE")
@@ -234,18 +241,29 @@ def process_recording(store, rec, *, defer_speakers=False):
             if skipped:
                 windows = []
             changed_days = set()
-            for start, end, speaker, text in windows:
-                inserted = db.execute(
-                    "INSERT INTO lines(clip,start_ms,end_ms,speaker,text) VALUES(?,?,?,?,?)",
-                    (part["id"], start, end, speaker, text),
-                )
-                if retention.placeholder(text) or retention.filler(text):
-                    db.execute(
-                        "INSERT INTO line_deletions(line_id,deleted_at) VALUES(?,?)",
-                        (inserted.lastrowid, int(time.time())),
+            groups = []
+            for index, window in enumerate(windows):
+                group = []
+                for start, end, speaker, text, label in proposals.get(
+                    index, [(*window, None)]
+                ):
+                    inserted = db.execute(
+                        "INSERT INTO lines(clip,start_ms,end_ms,speaker,text) VALUES(?,?,?,?,?)",
+                        (part["id"], start, end, speaker, text),
                     )
-                    continue
-                changed_days.add(day_of(start))
+                    if index in proposals:
+                        group.append((inserted.lastrowid, start, end, label))
+                    if retention.placeholder(text) or retention.filler(text):
+                        db.execute(
+                            "INSERT INTO line_deletions(line_id,deleted_at) VALUES(?,?)",
+                            (inserted.lastrowid, int(time.time())),
+                        )
+                        continue
+                    changed_days.add(day_of(start))
+                if group:
+                    groups.append(group)
+            if groups:
+                turn_groups.save(db, part["id"], groups)
             for changed_day in changed_days:
                 # New audio must not continuously retry a failed provider.
                 db.execute(

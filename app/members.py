@@ -185,6 +185,33 @@ def profiles(db, *, include_disabled=False):
     return result
 
 
+def _predictions(rows, active, eligible, turns, pinned, added):
+    """Apply the normal voice thresholds, then veto inconsistent identities."""
+    scores = {}
+    by_member = defaultdict(set)
+    for lid, mid in pinned.items():
+        cid, group, speaker = turns[lid]
+        if speaker is not None:
+            by_member[cid, group, mid].add(speaker)
+    for row in rows:
+        lid = row["id"]
+        voice = _feature(added.get(lid, row))
+        mid = _identify(voice, active, eligible) if voice and eligible else None
+        if lid in turns:
+            cid, group, speaker = turns[lid]
+            if speaker is None:
+                mid = None
+            elif mid is not None:
+                by_member[cid, group, mid].add(speaker)
+        scores[lid] = (mid, bool(voice))
+    for lid, (mid, voiced) in scores.items():
+        if lid in turns and mid is not None:
+            cid, group, _ = turns[lid]
+            if len(by_member[cid, group, mid]) > 1:
+                scores[lid] = (None, voiced)
+    return scores
+
+
 def match_clip(store, cid):
     """Finish new or previously queued work using the currently valid samples."""
     with store.db() as db:
@@ -196,11 +223,17 @@ def match_clip(store, cid):
         eligible = {mid for mid, voices in active.items() if len(voices) >= 2}
         if not eligible:
             return
+        rows = member_backfill.candidates(db, " AND l.clip=?", (cid,), recheck=True)
+        turns, _, pinned = member_backfill._turn_context(db, rows)
+        # Retain the old incremental behavior for ungrouped lines. All
+        # eligible siblings of a split are rechecked as a unit.
+        batch = [
+            r for r in rows if manual or r["previous_id"] is None or r["id"] in turns
+        ]
+        scores = _predictions(batch, active, eligible, turns, pinned, {})
         matches = []
-        for row in member_backfill.candidates(
-            db, " AND l.clip=?", (cid,), recheck=manual
-        ):
-            member = _identify(_feature(row), active, eligible)
+        for row in batch:
+            member, _ = scores[row["id"]]
             if member is not None:
                 matches.append((row["id"], member))
             elif row["previous_id"] is not None:

@@ -109,14 +109,18 @@ def _send(wav=None, client=None):
             if wav is None:
                 raise _failed() from None
             if attempt:
-                raise CloudError("上传语音窗口两次未完成，已保留录音，请检查连接后重新处理。") from None
+                raise CloudError(
+                    "上传语音窗口两次未完成，已保留录音，请检查连接后重新处理。"
+                ) from None
             time.sleep(0.5)
 
 
 def _exchange(wav, client):
     try:
         pool = (
-            nullcontext(client) if client is not None else relay_client(health=wav is None)
+            nullcontext(client)
+            if client is not None
+            else relay_client(health=wav is None)
         )
         with pool as conn:
             if wav is None:
@@ -164,14 +168,59 @@ def ready():
     return True
 
 
-def transcribe(pcm, *, client=None):
+def _wav_bytes(pcm):
     if not pcm or len(pcm) > MAX_SECONDS * RATE * 2 or len(pcm) % 2:
         raise CloudError("不支持的语音窗口长度。")
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wav:
         wav.setparams((1, 2, RATE, 0, "NONE", ""))
         wav.writeframes(pcm)
-    reply = _send(buf.getvalue(), client)
+    return buf.getvalue()
+
+
+def diarize(pcm, *, client):
+    """Optional model call, independent of ASR readiness and backoff."""
+    duration = (len(pcm) + 31) // 32
+    with client.stream(
+        "POST",
+        "/v1/audio/diarization",
+        content=_wav_bytes(pcm),
+        headers={"Content-Type": "audio/wav"},
+        timeout=httpx.Timeout(7, connect=3),
+    ) as response:
+        response.raise_for_status()
+        payload = bytearray()
+        for chunk in response.iter_bytes():
+            if len(payload) + len(chunk) > MAX_REPLY:
+                raise ValueError("invalid speaker response")
+            payload.extend(chunk)
+    data = json.loads(payload)
+    items = data["segments"]
+    if (
+        type(data["duration_ms"]) is not int
+        or data["duration_ms"] != duration
+        or not isinstance(items, list)
+        or len(items) > 512
+    ):
+        raise ValueError("invalid speaker response")
+    result = []
+    for item in items:
+        a, b = item["start_ms"], item["end_ms"]
+        tag, overlap = item["speaker"], item["overlap"]
+        if (
+            not all(type(x) is int for x in (a, b, tag))
+            or type(overlap) is not bool
+            or not 0 <= a < b <= duration
+            or not 0 <= tag <= 512
+            or (result and a < result[-1][0])
+        ):
+            raise ValueError("invalid speaker interval")
+        result.append((a, b, tag, overlap))
+    return result
+
+
+def transcribe(pcm, *, client=None):
+    reply = _send(_wav_bytes(pcm), client)
     text = reply.get("text") if isinstance(reply, dict) else None
     if not isinstance(text, str) or len(text) > 16384:
         raise _failed()

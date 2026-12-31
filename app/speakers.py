@@ -4,6 +4,7 @@ import base64
 import json
 import math
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -12,6 +13,7 @@ from collections import Counter, defaultdict
 from datetime import date
 from pathlib import Path
 
+from . import turn_groups
 from .store import bounds, day_of
 
 SCHEMA = """
@@ -183,7 +185,7 @@ def _unit(values):
     return tuple(x / norm for x in values)
 
 
-def _assign(features):
+def _assign(features, reserved=()):
     """Conservative incremental clustering, then retain established display numbers."""
     centers, sums, existing, members = [], [], [], []
     # Cached anchors precede newly arrived speech, so a late arrival before
@@ -228,7 +230,7 @@ def _assign(features):
         for index, counts in enumerate(existing)
         for num, n in counts.items()
     )
-    numbers, taken = {}, set()
+    numbers, taken = {}, set(reserved)
     for _, idx, num in votes:
         if idx not in numbers and num not in taken:
             numbers[idx] = num
@@ -245,6 +247,47 @@ def _assign(features):
     return assigned
 
 
+def _session_numbers(rows, groups):
+    """Honor local changes of speaker without treating them as voiceprints."""
+    ordinary, windows, occupied = [], defaultdict(list), set()
+    for row in rows:
+        for label in (row["manual_label"], row["legacy_label"]):
+            match = re.fullmatch(r"(?:讲话人|说话人) ([0-9]{1,10})", label or "")
+            if match:
+                occupied.add(int(match[1]))
+        if row["voiced_ms"] is None:
+            continue  # another upload in this session is awaiting extraction
+        group = groups.get(row["id"])
+        if group is None:
+            ordinary.append(row)
+        elif group[2] is not None:
+            windows[group].append(row)
+        # A deliberately uncertain interval must stay unassigned.
+
+    # A late upload can join two sessions which used the same display number.
+    # Keep the earliest window's number, leaving later windows free to move.
+    assigned, reserved, pending = {}, set(), []
+    for items in sorted(
+        windows.values(), key=lambda g: min((r["start_ms"], r["id"]) for r in g)
+    ):
+        votes = Counter(r["number"] for r in items if r["number"])
+        number = next((n for n, _ in votes.most_common() if n not in reserved), None)
+        if number:
+            reserved.add(number)
+            assigned.update((r["id"], number) for r in items)
+        else:
+            pending.append(items)
+    assigned.update(_assign(ordinary, reserved))
+    occupied.update(assigned.values())
+    number = 1
+    for items in pending:
+        while number in occupied:
+            number += 1
+        assigned.update((r["id"], number) for r in items)
+        number += 1
+    return assigned
+
+
 def _regroup(db, cid):
     for day in _days(db, cid):
         member_ids = _groups(db, day)[cid]
@@ -255,13 +298,17 @@ def _regroup(db, cid):
             marks = ",".join("?" for _ in chunk)
             rows.extend(
                 db.execute(
-                    f"""SELECT l.id,l.start_ms,f.embedding,f.voiced_ms,f.number
-                    FROM lines l JOIN speaker_features f ON f.line_id=l.id
+                    f"""SELECT l.id,l.start_ms,f.embedding,f.voiced_ms,f.number,
+                           m.label AS manual_label,
+                           CASE WHEN f.line_id IS NULL THEN l.speaker END AS legacy_label
+                    FROM lines l LEFT JOIN speaker_features f ON f.line_id=l.id
+                    LEFT JOIN speaker_manual m ON m.line_id=l.id
                     WHERE l.start_ms>=? AND l.start_ms<? AND l.clip IN ({marks})""",
                     (lo, hi, *chunk),
                 )
             )
-        assigned = _assign(rows)
+        groups = turn_groups.evidence(db, member_ids, remember=True)
+        assigned = _session_numbers(rows, groups)
         db.executemany(
             "UPDATE speaker_features SET number=? WHERE line_id=?",
             [

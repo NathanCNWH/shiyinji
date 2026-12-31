@@ -44,3 +44,16 @@ Read-Host '文字转发令牌' -AsSecureString | ConvertFrom-SecureString | Set-
 重启日记服务后，`/api/health` 的 `voice_route` 应为 `relay`。转发器的 `/v1/audio/health` 只检查转发入口与鉴权，最终请用一小段合成语音核对实际转写。并发窗口数通过 `DIARY_ASR_CONCURRENCY` 设置，默认 20，范围 1 至 20，建议按语音服务容量调整。配置损坏或转发不可达时会保留任务，不会切换到其他模型。模型超时、格式错误或上传重试仍失败时，请查看录音错误提示并手动重试。
 
 要恢复离线方式，请先安装[本地模型](../docs/local-asr.md)，移除 `DIARY_VOICE_CONFIG` 后重启日记服务。请勿把配置文件、令牌、录音和上游凭据放入仓库、命令行、截图或日志。
+
+## 可选说话人分段接口
+
+开启分句前，请先部署支持 `POST /v1/audio/diarization` 的语音上游。与转写接口共用已校验的 HTTPS 地址和语音鉴权。请求体为原始 `audio/wav`，标准 44 字节文件头，16 kHz 单声道 16 位 PCM，最长 18 秒。响应中的时间戳以输入音频起点为零，单位毫秒。示例使用虚构的两个讲话人编号。
+
+```json
+{"duration_ms":2000,"segments":[
+  {"start_ms":100,"end_ms":920,"speaker":0,"overlap":false},
+  {"start_ms":980,"end_ms":1900,"speaker":1,"overlap":false}
+]}
+```
+
+不要将匿名编号当作跨请求的身份。转发器只转发通过格式和边界校验的结果，不保存录音和返回内容。

@@ -3,6 +3,7 @@
 import json
 import logging
 import secrets
+from collections import defaultdict
 from datetime import date
 
 from . import speakers
@@ -95,7 +96,8 @@ def initialize(store):
             _write(db, task)
 
 
-# The anonymous number and the transcript are deliberately not matching inputs.
+# Enrollment still depends on the audio vector. A diarization label can only
+# veto conflicting predictions within one source window, never supply a name.
 # A legacy name can survive on an old line with no stored speaker feature.
 ELIGIBLE = """
     FROM lines l JOIN clips c ON c.id=l.clip
@@ -156,22 +158,68 @@ def _read_batch(db, task):
     )
 
 
-def _split_page(rows):
+def _turn_context(db, rows):
+    """Read other children of the same source, even on another page or day."""
+    from . import turn_groups
+
+    if not rows:
+        return {}, [], {}
+    evidence = turn_groups.evidence(db, {r["clip"] for r in rows})
+    if not evidence:
+        return {}, [], {}
+    ids = {r["id"] for r in rows}
+    wanted = {evidence[lid][:2] for lid in ids if lid in evidence}
+    turns = {lid: e for lid, e in evidence.items() if e[:2] in wanted}
+    peers, pinned = [], {}
+    # Children can have widely separated IDs after a historical split. The
+    # page's eligible rows already exclude manual corrections and samples.
+    outside = sorted(turns.keys() - ids)
+    for i in range(0, len(outside), 400):
+        block = outside[i : i + 400]
+        marks = ",".join("?" for _ in block)
+        peers.extend(
+            candidates(db, f" AND l.id IN ({marks}) ORDER BY l.id", block, recheck=True)
+        )
+        pinned.update(
+            db.execute(
+                f"""SELECT l.id,COALESCE(m.member_id,s.member_id)
+                    FROM lines l LEFT JOIN manual_members m ON m.line_id=l.id
+                    LEFT JOIN member_samples s ON s.line_id=l.id
+                    WHERE l.id IN ({marks}) AND (m.member_id IS NOT NULL OR s.member_id IS NOT NULL)
+                      AND l.id NOT IN (SELECT line_id FROM line_deletions)
+                      AND l.clip NOT IN (SELECT clip FROM clip_deletions)""",
+                block,
+            )
+        )
+    return turns, peers, pinned
+
+
+def _split_page(rows, turns, peers):
     """Group missing windows of at most one recording per background turn."""
     from . import members
 
-    missing = {}
-    clip = None
-    for index, row in enumerate(rows[:_BATCH]):
+    def group(row):
+        lid = row["id"]
+        return turns[lid][:2] if lid in turns else (None, lid)
+
+    needed = defaultdict(dict)
+    for row in rows[:_BATCH] + peers:
+        if row["id"] in turns and turns[row["id"]][2] is None:
+            continue
         if (
             row["embedding"] is None
             and members.MIN_VOICE_MS <= row["end_ms"] - row["start_ms"] <= 30000
             and row["clip_start"] <= row["start_ms"] < row["end_ms"] <= row["clip_end"]
         ):
+            needed[group(row)][row["id"]] = row["signature"]
+    missing = {}
+    clip = None
+    for index, row in enumerate(rows[:_BATCH]):
+        if group(row) in needed:
             if clip is not None and clip != row["clip"]:
                 return rows[:index], clip, missing
             clip = row["clip"]
-            missing[row["id"]] = row["signature"]
+            missing.update(needed[group(row)])
     return rows[:_BATCH], clip, missing
 
 
@@ -209,24 +257,27 @@ def _prepare(store, clip, missing):
         return None, {}, set(missing)
 
 
-def _process(store, task, rows, profiles):
+def _process(store, task, rows, profiles, page):
     from . import members
 
     # Do not hold the diary write lock during vector comparisons.
     usable = {mid for mid, voices in profiles.items() if len(voices) >= 2}
-    batch, clip, missing = _split_page(rows)
+    batch, clip, missing, context = page
+    turns, peers, pinned = context
     snapshot, added, unavailable = (
         _prepare(store, clip, missing) if usable else (None, {}, set())
     )
-    scores = {}
-    if usable:
-        for row in batch:
-            lid = row["id"]
-            voice = members._feature(added.get(lid, row))
-            scores[lid] = (
-                members._identify(voice, profiles, usable) if voice else None,
-                bool(voice),
-            )
+    # A source can straddle midnight. The other day's current assignment
+    # cannot be changed by this job, so it remains a constraint.
+    lo, hi = bounds(date.fromisoformat(task["day"])) if task["day"] else (None, None)
+    held = dict(pinned)
+    for peer in peers:
+        outside = peer["id"] > task["ceiling"] or (
+            lo is not None and not lo <= peer["start_ms"] < hi
+        )
+        if outside and peer["previous_id"] is not None:
+            held[peer["id"]] = peer["previous_id"]
+    scores = members._predictions(batch + peers, profiles, usable, turns, held, added)
 
     with store.db() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -251,12 +302,19 @@ def _process(store, task, rows, profiles):
             original = {r["id"]: tuple(r) for r in batch}
             marks = ",".join("?" for _ in batch)
             current = candidates(db, f" AND l.id IN ({marks})", original, recheck=True)
+            if _turn_context(db, current) != context or any(
+                r["id"] in turns and tuple(r) != original[r["id"]] for r in current
+            ):
+                # A sibling changed while scoring. Retry with its current
+                # feature and protection state before advancing the cursor.
+                return
+            unchecked = {turns[i][:2] for i in unavailable if i in turns}
             accepted, revoke = [], []
             for r in current:
                 lid = r["id"]
                 if tuple(r) != original[lid]:
                     continue
-                if lid in unavailable:
+                if lid in unavailable or (lid in turns and turns[lid][:2] in unchecked):
                     task["unavailable"] += 1
                     continue
                 mid, voiced = scores[lid]
@@ -317,7 +375,11 @@ def run_batch(store):
         with store.db() as db:
             profiles = members.profiles(db)
             rows = _read_batch(db, task)
-        _process(store, task, rows, profiles)
+            context = _turn_context(db, rows[:_BATCH])
+            batch, clip, missing = _split_page(rows, *context[:2])
+            if context[0] and len(batch) < min(_BATCH, len(rows)):
+                context = _turn_context(db, batch)
+        _process(store, task, rows, profiles, (batch, clip, missing, context))
         return True
     except Exception as exc:  # noqa: BLE001 - isolate failures without leaking private data
         log.warning("家庭成员补匹配中断，异常类型 %s", type(exc).__name__)

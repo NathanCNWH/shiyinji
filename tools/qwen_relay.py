@@ -97,7 +97,10 @@ def _audio_file(content_type, body):
         parser.parser.callbacks.clear()
     if not complete or fields != ASR_FIELDS or not audio:
         raise ValueError
+    return _pcm_wav(audio)
 
+
+def _pcm_wav(audio):
     # The diary sends a canonical 44-byte PCM WAV header. Reject extra metadata,
     # truncated samples and inconsistent lengths before forwarding the file.
     size = len(audio) - _WAV.size
@@ -138,8 +141,12 @@ def _add_audio(app, origin, service_key, access_key):
     async def audio_health():
         return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
 
+    @app.post("/v1/audio/diarization", dependencies=[Depends(authorize)])
     @app.post("/v1/audio/transcriptions", dependencies=[Depends(authorize)])
     async def transcribe(request: Request):
+        diarize = request.url.path == "/v1/audio/diarization"
+        if diarize and request.headers.get("content-type") != "audio/wav":
+            return JSONResponse({"error": "expected audio/wav"}, 415)
         received_at = time.monotonic()
         body = bytearray()
         try:
@@ -153,7 +160,10 @@ def _add_audio(app, origin, service_key, access_key):
                     if len(body) + len(chunk) > ASR_LIMIT:
                         return JSONResponse({"error": "request too large"}, 413)
                     body.extend(chunk)
-            audio = _audio_file(request.headers.get("content-type"), bytes(body))
+            if diarize:
+                audio = _pcm_wav(bytes(body))
+            else:
+                audio = _audio_file(request.headers.get("content-type"), bytes(body))
         except (ClientDisconnect, TimeoutError):
             print(datetime.now().isoformat(timespec="seconds"), "upload", 408,
                   round(time.monotonic() - received_at, 2), "s", flush=True)
@@ -166,22 +176,32 @@ def _add_audio(app, origin, service_key, access_key):
         start = time.monotonic()
         status = 502
         try:
-            res = await app.state.audio_client.post(
-                endpoint,
-                headers={"Authorization": "Bearer " + service_key},
-                data=ASR_FIELDS,
-                files={"file": ("clip.wav", audio, "audio/wav")},
-            )
+            headers = {"Authorization": "Bearer " + service_key}
+            if diarize:
+                res = await app.state.audio_client.post(
+                    origin.rstrip("/") + "/audio/diarization",
+                    headers={**headers, "Content-Type": "audio/wav"},
+                    content=audio,
+                )
+            else:
+                res = await app.state.audio_client.post(
+                    endpoint,
+                    headers=headers,
+                    data=ASR_FIELDS,
+                    files={"file": ("clip.wav", audio, "audio/wav")},
+                )
             if res.status_code != 200:
                 if res.status_code in (429, 503):
                     status = res.status_code
                 return JSONResponse({"error": "upstream unavailable"}, status)
-            text = res.json()["text"]
-            if not isinstance(text, str):
-                raise TypeError
-            response = JSONResponse(
-                {"text": text}, headers={"Cache-Control": "no-store"}
-            )
+            data = res.json()
+            if diarize:
+                payload = _turns(data, (len(audio) - _WAV.size + 31) // 32)
+            else:
+                if not isinstance(data["text"], str):
+                    raise TypeError
+                payload = {"text": data["text"]}
+            response = JSONResponse(payload, headers={"Cache-Control": "no-store"})
             status = 200
             return response
         except httpx.TimeoutException:
@@ -192,12 +212,29 @@ def _add_audio(app, origin, service_key, access_key):
         finally:
             print(
                 datetime.now().isoformat(timespec="seconds"),
-                "asr",
+                "diarization" if diarize else "asr",
                 status,
                 round(time.monotonic() - start, 2),
                 "s",
                 flush=True,
             )
+
+
+def _turns(data, duration):
+    items = data["segments"]
+    if data["duration_ms"] != duration or not isinstance(items, list) or len(items) > 512:
+        raise ValueError
+    result = []
+    for item in items:
+        a, b, speaker = item["start_ms"], item["end_ms"], item["speaker"]
+        if not all(type(v) is int for v in (a, b, speaker)):
+            raise ValueError
+        if not (0 <= a < b <= duration and 0 <= speaker <= 512):
+            raise ValueError
+        if type(item["overlap"]) is not bool:
+            raise ValueError
+        result.append(dict(start_ms=a, end_ms=b, speaker=speaker, overlap=item["overlap"]))
+    return {"duration_ms": duration, "segments": result}
 
 
 def make_app(
