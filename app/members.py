@@ -4,14 +4,14 @@ import math
 import struct
 import unicodedata
 from collections import defaultdict
+from datetime import date
 
 from fastapi import HTTPException
 
-from . import speakers
+from . import member_backfill, speakers
 
-# Reference the existing acoustic cache instead of persisting a second copy of
-# someone's voice. Snapshot eligibility at import, including recordings that
-# may sit unprocessed in the queue for days before their turn.
+# Keep the legacy import-scope table and its triggers for storage compatibility.
+# Matching now checks the currently enabled reference profiles, even for older lines.
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS family_members(
  id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -64,6 +64,19 @@ CREATE TRIGGER IF NOT EXISTS member_feature_changed
 END;
 """
 
+# Additive tables keep legacy manual labels usable after a profile is removed.
+IDENTITY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS member_roles(
+ member_id INTEGER NOT NULL PRIMARY KEY REFERENCES family_members(id) ON DELETE CASCADE,
+ role_code TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS manual_members(
+ line_id INTEGER NOT NULL PRIMARY KEY REFERENCES speaker_manual(line_id) ON DELETE CASCADE,
+ member_id INTEGER NOT NULL REFERENCES family_members(id) ON DELETE CASCADE
+);
+"""
+ROLES = ("", "爸爸", "妈妈", "孩子", "爷爷", "奶奶", "外公", "外婆", "其他家人")
+
 MIN_VOICE_MS = 1800
 MIN_SECOND = 0.55
 MIN_SCORE = 0.65
@@ -92,15 +105,17 @@ def mark_rematch(db, cid: str):
         db.execute("INSERT OR IGNORE INTO member_rematch(clip) VALUES(?)", (cid,))
 
 
-def corrected(db, lid: int, label: str):
+def corrected(db, lid: int, label: str, member_id=None):
     """An explicit correction vetoes automatic naming even after a manual undo."""
     if _installed(db):
         sample = db.execute(
-            """SELECT m.name FROM member_samples s JOIN family_members m ON m.id=s.member_id
+            """SELECT m.id,m.name FROM member_samples s JOIN family_members m ON m.id=s.member_id
                WHERE s.line_id=?""",
             (lid,),
         ).fetchone()
-        if sample and sample["name"] != label:
+        if sample and (
+            sample["name"] != label or member_id not in (None, sample["id"])
+        ):
             raise HTTPException(
                 409, "这句已登记为家庭成员样本，请先移除原样本，再更正讲话人。"
             )
@@ -109,7 +124,7 @@ def corrected(db, lid: int, label: str):
 
 
 def _feature(row):
-    if row["voiced_ms"] < MIN_VOICE_MS or not row["embedding"]:
+    if not row["embedding"] or (row["voiced_ms"] or 0) < MIN_VOICE_MS:
         return None
     try:
         return speakers._unit(speakers.VECTOR.unpack(row["embedding"]))
@@ -146,89 +161,126 @@ def _identify(voice, profiles, eligible):
     return mid
 
 
+def profiles(db, *, include_disabled=False):
+    """Only independent, usable references count toward eligibility."""
+    result = defaultdict(list)
+    last_end = {}
+    rows = db.execute(
+        """SELECT s.member_id,l.clip,l.start_ms,l.end_ms,f.voiced_ms,f.embedding,m.enabled
+           FROM member_samples s JOIN family_members m ON s.member_id=m.id
+           JOIN speaker_features f ON s.line_id=f.line_id
+           JOIN lines l ON l.id=s.line_id
+           ORDER BY s.member_id,l.clip,l.end_ms,l.id"""
+    )
+    for row in rows:
+        if not include_disabled and not row["enabled"]:
+            continue
+        key = (row["member_id"], row["clip"])
+        if row["start_ms"] < last_end.get(key, row["start_ms"]):
+            continue
+        voice = _feature(row)
+        if voice and row["voiced_ms"] <= row["end_ms"] - row["start_ms"] <= 30000:
+            last_end[key] = row["end_ms"]
+            result[row["member_id"]].append(voice)
+    return result
+
+
 def match_clip(store, cid):
-    """Only an imported-after-enrollment clip or an explicit rematch may acquire names."""
+    """Finish new or previously queued work using the currently valid samples."""
     with store.db() as db:
         if not _installed(db):
             return
         db.execute("BEGIN IMMEDIATE")
         manual = db.execute("DELETE FROM member_rematch WHERE clip=?", (cid,)).rowcount
-        profiles = defaultdict(list)
-        for row in db.execute(
-            """SELECT s.member_id, f.voiced_ms,f.embedding FROM member_samples s
-               JOIN family_members m ON s.member_id=m.id
-               JOIN speaker_features f ON s.line_id=f.line_id WHERE m.enabled=1"""
-        ):
-            voice = _feature(row)
-            if voice:
-                profiles[row["member_id"]].append(voice)
-        if not profiles:
-            return
-        eligible = (
-            set(profiles)
-            if manual
-            else {
-                r[0]
-                for r in db.execute(
-                    """SELECT ms.member_id FROM member_scope ms
-                   JOIN clips c ON c.parent=ms.recording WHERE c.id=?""",
-                    (cid,),
-                )
-            }
-        )
+        active = profiles(db)
+        eligible = {mid for mid, voices in active.items() if len(voices) >= 2}
         if not eligible:
             return
-        db.execute(
-            "DELETE FROM member_matches WHERE line_id IN (SELECT id FROM lines WHERE clip=?)",
-            (cid,),
-        )
         matches = []
-        for row in db.execute(
-            """SELECT l.id,f.voiced_ms,f.embedding FROM lines l
-               JOIN speaker_features f ON f.line_id=l.id WHERE l.clip=?
-               AND l.id NOT IN (SELECT line_id FROM member_samples)
-               AND l.id NOT IN (SELECT line_id FROM speaker_manual)
-               AND l.id NOT IN (SELECT line_id FROM member_exclusions)""",
-            (cid,),
+        for row in member_backfill.candidates(
+            db, " AND l.clip=?", (cid,), recheck=manual
         ):
-            member = _identify(_feature(row), profiles, eligible)
+            member = _identify(_feature(row), active, eligible)
             if member is not None:
                 matches.append((row["id"], member))
-        db.executemany(
-            "INSERT INTO member_matches(line_id,member_id) VALUES(?,?)", matches
-        )
+            elif row["previous_id"] is not None:
+                db.execute("DELETE FROM member_matches WHERE line_id=?", (row["id"],))
+        member_backfill.save_matches(db, matches)
 
 
 def annotate(db, lines):
     """Overlay the display name on an already annotated session. No feature columns."""
+    if not lines:
+        return
+    installed = _installed(db)
+    options = []
+    if installed:
+        options = [
+            dict(r)
+            for r in db.execute(
+                """SELECT m.id,m.name,COALESCE(r.role_code,'') AS role
+                   FROM family_members m LEFT JOIN member_roles r ON r.member_id=m.id
+                   WHERE m.enabled=1 ORDER BY m.id"""
+            )
+        ]
     for row in lines:
         row["member_id"] = None
+        row["member_options"] = options
+        row["member_role"] = ""
         row["speaker_source"] = "manual" if row["speaker_manual"] else "session"
-    if not lines or not _installed(db):
+    if not installed:
         return
     for i in range(0, len(lines), 400):
-        subset = {r["id"]: r for r in lines[i : i + 400] if not r["speaker_manual"]}
-        if not subset:
-            continue
+        subset = {r["id"]: r for r in lines[i : i + 400]}
         marks = ",".join("?" for _ in subset)
         for item in db.execute(
-            f"""SELECT l.id,m.id AS mid,m.name,s.line_id AS sample
+            f"""SELECT l.id,m.id AS mid,m.name,s.line_id AS sample,b.line_id AS manual,
+                       COALESCE(r.role_code,'') AS role
                 FROM lines l LEFT JOIN member_samples s ON s.line_id=l.id
                 LEFT JOIN member_matches a ON a.line_id=l.id
-                JOIN family_members m ON m.id=COALESCE(s.member_id,a.member_id)
-                WHERE l.id IN ({marks}) AND (s.line_id IS NOT NULL OR m.enabled=1)""",
+                LEFT JOIN manual_members b ON b.line_id=l.id
+                JOIN family_members m ON m.id=COALESCE(b.member_id,s.member_id,a.member_id)
+                LEFT JOIN member_roles r ON r.member_id=m.id
+                WHERE l.id IN ({marks})
+                  AND (b.line_id IS NOT NULL OR s.line_id IS NOT NULL OR m.enabled=1)""",
             tuple(subset),
         ):
             row = subset[item["id"]]
+            if row["speaker_manual"] and item["manual"] is None:
+                continue
             row["member_id"] = item["mid"]
+            row["member_role"] = item["role"] if item["role"] in ROLES else ""
             row["speaker"] = item["name"]
-            row["speaker_source"] = "sample" if item["sample"] is not None else "auto"
+            if item["manual"] is not None:
+                row["speaker_manual"] = True
+                row["speaker_source"] = "manual"
+            else:
+                row["speaker_source"] = (
+                    "sample" if item["sample"] is not None else "auto"
+                )
             row["speaker_linked"] = True
 
 
 def _member(db, mid):
-    if not db.execute("SELECT 1 FROM family_members WHERE id=?", (mid,)).fetchone():
+    member = db.execute(
+        "SELECT name,enabled FROM family_members WHERE id=?", (mid,)
+    ).fetchone()
+    if not member:
         raise HTTPException(404, "找不到该家庭成员。")
+    return member
+
+
+def _set_role(db, mid, role):
+    if role not in ROLES:
+        raise HTTPException(400, "请选择列表中的家庭角色。")
+    if role:
+        db.execute(
+            """INSERT INTO member_roles(member_id,role_code) VALUES(?,?)
+               ON CONFLICT(member_id) DO UPDATE SET role_code=excluded.role_code""",
+            (mid, role),
+        )
+    else:
+        db.execute("DELETE FROM member_roles WHERE member_id=?", (mid,))
 
 
 def _name(db, value, mid=None):
@@ -268,7 +320,8 @@ def _candidate(db, lid, mid):
         row["member_id"] is None
         and db.execute(
             """SELECT 1 FROM speaker_manual s JOIN family_members m ON m.id=?
-           WHERE s.line_id=? AND s.label<>m.name""",
+           LEFT JOIN manual_members b ON s.line_id=b.line_id
+           WHERE s.line_id=? AND (b.member_id<>m.id OR (b.member_id IS NULL AND s.label<>m.name))""",
             (mid, lid),
         ).fetchone()
     ):
@@ -346,6 +399,7 @@ def _enroll(store, mid, lid):
                 "INSERT INTO member_samples(line_id,member_id) VALUES(?,?)", (lid, mid)
             )
             db.execute("DELETE FROM member_matches WHERE line_id=?", (lid,))
+            member_backfill.schedule(db)
     except (OSError, ValueError, StopIteration):
         raise HTTPException(
             409, "未能从这句录音提取声音特征，请核对音频和本机模型。"
@@ -357,10 +411,14 @@ def _list(db):
         r["id"]: {
             "id": r["id"],
             "name": r["name"],
+            "role": r["role"],
             "enabled": bool(r["enabled"]),
             "samples": [],
         }
-        for r in db.execute("SELECT id,name,enabled FROM family_members ORDER BY id")
+        for r in db.execute(
+            """SELECT m.id,m.name,m.enabled,COALESCE(r.role_code,'') AS role
+               FROM family_members m LEFT JOIN member_roles r ON r.member_id=m.id ORDER BY m.id"""
+        )
     }
     for row in db.execute(
         """SELECT s.member_id,s.line_id,l.clip,l.start_ms,l.end_ms,c.start_ms AS clip_start_ms
@@ -369,9 +427,11 @@ def _list(db):
     ):
         sample = dict(row)
         members[sample.pop("member_id")]["samples"].append(sample)
+    valid = profiles(db, include_disabled=True)
     for profile in members.values():
         profile["sample_count"] = len(profile["samples"])
-        profile["ready"] = profile["enabled"] and profile["sample_count"] >= 2
+        profile["valid_samples"] = len(valid.get(profile["id"], ()))
+        profile["ready"] = profile["enabled"] and profile["valid_samples"] >= 2
     return list(members.values())
 
 
@@ -380,7 +440,11 @@ def install(app, store):
     def list_members():
         with store().db() as db:
             db.execute("BEGIN")
-            return {"members": _list(db), "available": speakers.available()}
+            return {
+                "members": _list(db),
+                "available": speakers.available(),
+                "backfill": member_backfill.status(db),
+            }
 
     @app.post("/api/members")
     def create_member(data: dict):
@@ -390,11 +454,47 @@ def install(app, store):
             mid = db.execute(
                 "INSERT INTO family_members(name) VALUES(?)", (name,)
             ).lastrowid
+            if "role" in data:
+                _set_role(db, mid, data["role"])
+            if member_backfill.status(db)["state"] == "idle":
+                member_backfill.schedule(db)
         return {"ok": True, "id": mid}
+
+    @app.post("/api/members/rematch")
+    def rematch(data: dict):
+        day = ""
+        if data == {"scope": "all"}:
+            pass
+        elif set(data) == {"scope", "day"} and data["scope"] == "day":
+            day = data["day"]
+            try:
+                parsed = date.fromisoformat(day)
+                if parsed.isoformat() != day or parsed == date.max:
+                    raise ValueError
+            except (TypeError, ValueError):
+                raise HTTPException(400, "请选择有效日期。") from None
+        else:
+            raise HTTPException(400, "请选择按天或全部日期重新识别。")
+        with store().db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            job = member_backfill.status(db)
+            if job["state"] in ("queued", "running"):
+                if not job["day"] or job["day"] == day:
+                    return {"ok": True, "existing": True, "backfill": job}
+                if day:
+                    raise HTTPException(
+                        409, "另一天正在重新识别，请等待完成或选择全部日期。"
+                    )
+            member_backfill.schedule(db, day)
+            return {
+                "ok": True,
+                "existing": False,
+                "backfill": member_backfill.status(db),
+            }
 
     @app.post("/api/members/{mid}")
     def change_member(mid: int, data: dict):
-        if not data or set(data) - {"name", "enabled"}:
+        if not data or set(data) - {"name", "enabled", "role"}:
             raise HTTPException(400, "请提供新的名称或匹配开关。")
         if "enabled" in data and type(data["enabled"]) is not bool:
             raise HTTPException(400, "匹配开关必须为布尔值。")
@@ -402,23 +502,44 @@ def install(app, store):
             db.execute("BEGIN IMMEDIATE")
             _member(db, mid)
             if "name" in data:
+                name = _name(db, data["name"], mid)
                 db.execute(
                     "UPDATE family_members SET name=? WHERE id=?",
-                    (_name(db, data["name"], mid), mid),
+                    (name, mid),
                 )
-            if "enabled" in data:
                 db.execute(
-                    "UPDATE family_members SET enabled=? WHERE id=?",
-                    (data["enabled"], mid),
+                    """UPDATE speaker_manual SET label=? WHERE line_id IN
+                       (SELECT line_id FROM manual_members WHERE member_id=?)""",
+                    (name, mid),
                 )
+            if "role" in data:
+                _set_role(db, mid, data["role"])
+            if "enabled" in data:
+                changed = db.execute(
+                    "UPDATE family_members SET enabled=? WHERE id=? AND enabled<>?",
+                    (data["enabled"], mid, data["enabled"]),
+                )
+                if changed.rowcount:
+                    member_backfill.schedule(db)
         return {"ok": True}
 
     @app.post("/api/members/{mid}/delete")
     def delete_member(mid: int, data: dict):
         _confirmed(data)
         with store().db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            # Deleting a profile also withdraws its sample lines. Do not
+            # immediately propose one of those examples for another member.
+            refs = db.execute(
+                "SELECT line_id FROM member_samples WHERE member_id=?", (mid,)
+            ).fetchall()
             if not db.execute("DELETE FROM family_members WHERE id=?", (mid,)).rowcount:
                 raise HTTPException(404, "该成员已不存在。")
+            db.executemany(
+                "INSERT OR IGNORE INTO member_exclusions(line_id) VALUES(?)",
+                [(r[0],) for r in refs],
+            )
+            member_backfill.schedule(db)
         return {"ok": True}
 
     @app.post("/api/members/{mid}/samples")
@@ -437,9 +558,11 @@ def install(app, store):
     def remove_sample(mid: int, lid: int, data: dict):
         _confirmed(data)
         with store().db() as db:
+            db.execute("BEGIN IMMEDIATE")
             if not db.execute(
                 "DELETE FROM member_samples WHERE line_id=? AND member_id=?", (lid, mid)
             ).rowcount:
                 raise HTTPException(404, "找不到该成员的这条样本。")
             db.execute("INSERT OR IGNORE INTO member_exclusions VALUES(?)", (lid,))
+            member_backfill.schedule(db)
         return {"ok": True}

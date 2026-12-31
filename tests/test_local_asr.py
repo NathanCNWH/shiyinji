@@ -11,8 +11,9 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 
-from app import asr_worker
+from app import asr_worker, jobs, main, remote_voice
 from app import local_asr as local
 from app.cloud import CloudError
 
@@ -20,6 +21,7 @@ from app.cloud import CloudError
 @pytest.fixture(autouse=True)
 def offline(monkeypatch, tmp_path):
     local.shutdown()
+    monkeypatch.delenv("DIARY_VOICE_CONFIG", raising=False)
     monkeypatch.setenv("DIARY_LOCAL_ASR_ROOT", str(tmp_path))
     monkeypatch.setattr(
         httpx.HTTPTransport, "handle_request", lambda *_: pytest.fail("network access")
@@ -96,6 +98,47 @@ def test_missing_assets_are_visible_without_cloud_fallback(tmp_path, installed):
     assert not local.available()
     with pytest.raises(CloudError, match="本地千问"):
         local.transcribe(wav(tmp_path, signal(100)))
+
+
+def test_self_hosted_queue_and_record_views_do_not_require_a_relay(
+    tmp_path, installed, monkeypatch
+):
+    monkeypatch.setenv("DIARY_LAN_HOST", "127.0.0.1")
+    monkeypatch.setattr(remote_voice, "ready", lambda: pytest.fail("unexpected relay probe"))
+    monkeypatch.setattr(local, "_spawn", lambda _: Process(b'"offline"\n'))
+    with TestClient(
+        main.application(tmp_path / "diary", worker=False),
+        base_url="http://127.0.0.1",
+    ) as client:
+        store = client.app.state.store
+        folder = store.root / "audio" / "fixture"
+        folder.mkdir()
+        path = wav(folder, signal(250))
+        with store.db() as db:
+            db.execute(
+                """INSERT INTO recordings(id,name,start_ms,mode,state,created)
+                   VALUES('fixture','fixture',0,'clean','queued','')"""
+            )
+            db.execute(
+                "INSERT INTO clips VALUES('audio','fixture',0,250,'',?,0)", (path.name,)
+            )
+        assert jobs.run_one(store, "voice")
+        assert client.get("/api/health").json()["voice_route"] == "local"
+        for route in ("day", "day/status", "records", "timeline"):
+            view = client.get("/api/" + route, params={"day": "1970-01-01"}).json()
+            assert view["voice_route"] == view["voice_compute"] == "local"
+        assert view["asr"] and [r["text"] for r in view["lines"]] == ["offline"]
+
+
+def test_explicit_invalid_relay_never_switches_to_an_installed_local_model(
+    tmp_path, installed, monkeypatch
+):
+    monkeypatch.setenv("DIARY_VOICE_CONFIG", str(tmp_path / "absent.json"))
+    monkeypatch.setattr(remote_voice, "_retry_at", 0)
+    assert local.route() == "relay" and local.status() == "waiting"
+    assert not local.configured()
+    with pytest.raises(remote_voice.Unavailable):
+        local.transcribe(wav(tmp_path, signal(250)))
 
 
 def test_silence_dc_and_stationary_noise_do_not_load_model(tmp_path, installed):

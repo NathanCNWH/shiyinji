@@ -70,6 +70,11 @@
 
   async function openRecorders() {
     if (panel.open) return;
+    if (/^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+$/.test(location.hostname)) {
+      $("#phone-network").textContent =
+        "手机先连接 Tailscale。在应用的「设置」中选择「切换服务器」，切换到 " +
+        location.origin + "。未保存此地址时，请用下方配对码重新连接。旧地址有待传录音时请保留应用数据，不要卸载。";
+    }
     panel.showModal();
     panel.scrollTop = 0;
     $("#new-pair").disabled = true;

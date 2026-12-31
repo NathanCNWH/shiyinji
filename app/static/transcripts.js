@@ -6,6 +6,7 @@ const refinePanel = $("#refine-panel");
 const speakerPanel = $("#speaker-panel");
 const refineAudio = $("#refine-audio");
 const speakerAudio = $("#speaker-audio");
+const speakerPlayback = playback(speakerAudio, "speaker", renderListen);
 const refineButton = $("#confirm-refine");
 let target = null,
   correction = null;
@@ -13,7 +14,7 @@ let target = null,
 function recordingNotice() {
   return (
     "请先征得家人同意。" +
-    (data.asr ? "本地千问会离线转写，只保存降噪版音频。" : "降噪后将等待本地千问就绪。") +
+    (data.voice_route==="local"?"日记服务在本机完成降噪和离线初转，模型未配置时保留任务。":data.asr ? "降噪后的语音片段经电脑转发给 Qwen3 语音服务器，日记保留降噪录音和转写结果。" : "降噪后将等待语音转发就绪。") +
     "整理高光时会将转写文字发给已配置的文字模型。只有手动确认复转时，选中的音频才会发给百炼。"
   );
 }
@@ -77,7 +78,8 @@ function utterance(line) {
     title="${label} · ${mark}" aria-label="更正 ${clock(line.start_ms)} 的讲话人，当前为${label}${badge ? "，" + badge : ""}">
     <span>${label}</span>${badge ? `<small>${badge}</small>` : icon("pencil")}</button>`;
   const listen = `data-play="${line.clip}" data-mode="clean" data-line="${line.id}"`;
-  const when = `<time>${clock(line.start_ms)}</time>`;
+  const duration = playbackTime(line.end_ms - line.start_ms);
+  const when = `<time>${clock(line.start_ms)}${line.end_ms - line.start_ms < 1000 ? `<small>${duration}</small>` : ""}</time>`;
   if (!familyEnabled())
     return `<div class="utterance">${who}
     <button class="sentence" ${listen}>${when}<span>${text(line.text)}</span></button>
@@ -90,10 +92,10 @@ function utterance(line) {
       : state === "done" && line.refine.text && line.refine.text !== line.text && !line.text_version
         ? "有候选"
         : "";
-  return `<div class="utterance editable">
-    <button class="line-play" ${listen} aria-label="回听 ${clock(line.start_ms)} 这一句">${icon("play")}</button>
+  return `<div class="utterance editable" id="line-${line.id}">
+    <button class="line-play" ${listen} aria-label="回听 ${clock(line.start_ms)} 这一句，${duration}">${icon("play")}</button>
     ${when}${who}
-    <button class="edit-text" data-edit-line="${line.id}" title="编辑或复转这句话">${text(line.text)}${
+    <button class="edit-text" data-edit-line="${line.id}" title="编辑、复转或隐藏这句话">${records.mark(line.text)}${
       note ? `<small>${note}</small>` : ""
     }</button>
   </div>`;
@@ -103,21 +105,24 @@ function cloudLines(kind, item) {
   if (!result.lines?.length) return `<div class="quote">${text(result.text || "未识别到文字。")}</div>`;
   const mode = kind === "clip" ? "clean" : "highlight";
   // Cloud speaker numbers are scoped to the individual request, never a session.
-  return `<div class="refined-lines">${result.lines
+  const paged = data.paged && kind === "clip";
+  const offset = item.cloudOffset || 0, total = result.lines.length, limit = records.lineLimit;
+  const rows = paged ? result.lines.slice(offset, offset + limit) : result.lines;
+  return `<div class="refined-lines">${rows
     .map(
       (s, index) =>
-        `<button class="sentence" data-play="${item.id}" data-mode="${mode}" data-line="cloud-${index}">
+        `<button class="sentence" data-play="${item.id}" data-mode="${mode}" data-line="cloud-${offset + index}">
       <time>${clock(s.start_ms)}</time><span>${text(s.text)}</span>
     </button>`,
     )
-    .join("")}</div>`;
+    .join("")}</div>` + (paged ? records.pager({ offset, total, limit, has_more: offset + limit < total }, item.id) : "");
 }
 
 async function transcriptAction(b) {
   const a = b.dataset;
   if (a.draft) {
     preferredDraft.set(a.item, a.draft);
-    render();
+    render(data.paged);
     $$("[data-draft]")
       .find((el) => el.dataset.item === a.item && el.dataset.draft === a.draft)
       ?.focus({ preventScroll: true });
@@ -155,14 +160,14 @@ function clearAudio(audio) {
 function openRefine(kind, item) {
   const isClip = kind === "clip";
   const mode = isClip ? "clean" : "highlight";
-  player.pause();
+  mainPlayback.pause();
   target = { kind, id: item.id };
   $("#refine-title").textContent = isClip ? "复转整个录音片段" : "复转这条高光";
   $("#refine-name").textContent = isClip
     ? "录音片段 · " + recordingName(data.recordings.find((r) => r.id === item.parent))
     : "高光 · " + item.title;
   $("#refine-range").textContent =
-    `${clock(item.start_ms)} – ${clock(item.end_ms)} · ${dur(item.end_ms - item.start_ms)} · ${
+    `${clock(item.start_ms)} – ${clock(item.end_ms)} · ${dur(item.duration_ms ?? item.end_ms - item.start_ms)} · ${
       isClip || !item.has_original ? "降噪音频" : "历史高光音频"
     }`;
   refineAudio.src = "/api/audio/" + item.id + "/" + mode;
@@ -222,14 +227,21 @@ refineButton.onclick = async () => {
 };
 
 function openSpeaker(line) {
-  player.pause();
+  mainPlayback.pause();
   const clip = data.clips.find((c) => c.id === line.clip);
-  correction = {
-    id: line.id,
+  const members = line.member_options || [];
+  correction = { id: line.id, members, chosen: members.find((m) => m.id === line.member_id) };
+  $("#speaker-family").hidden = !members.length;
+  $("#speaker-members").innerHTML = members.map((m) =>
+    `<button type="button" data-member-id="${m.id}" aria-pressed="${m.id === line.member_id}">${text(m.name)}${m.role && m.role !== m.name ? ` <small>· ${text(m.role)}</small>` : ""}</button>`
+  ).join("");
+  speakerPlayback.setSource({
+    url: familyEnabled() ? "/api/audio/line/" + line.id : "/api/audio/" + line.clip + "/clean",
+    enhance: data.paged,
     start: familyEnabled() ? 0 : Math.max(0, (line.start_ms - clip.start_ms) / 1000 - 0.25),
-    end: familyEnabled() ? Infinity : (line.end_ms - clip.start_ms) / 1000 + 0.35,
-  };
-  speakerAudio.src = familyEnabled() ? "/api/audio/line/" + line.id : "/api/audio/" + line.clip + "/clean";
+    end: familyEnabled() ? null : (line.end_ms - clip.start_ms) / 1000 + 0.35,
+  });
+  $("#speaker-duration").textContent = playbackTime(line.end_ms - line.start_ms);
   $("#speaker-quote").textContent = line.text;
   $("#speaker-register").hidden = !familyEnabled();
   $("#speaker-options").innerHTML = (line.speaker_options || [])
@@ -237,44 +249,48 @@ function openSpeaker(line) {
     .join("");
   $("#speaker-name").value = line.speaker === "待确认" ? "" : line.speaker || "";
   $("#undo-speaker").hidden = !line.speaker_manual;
-  renderListen();
   speakerPanel.showModal();
 }
 
 function renderListen() {
-  $("#speaker-listen").innerHTML = speakerAudio.paused ? icon("play") + "回听这一句" : "暂停";
+  $("#speaker-listen").innerHTML = speakerPlayback.active() ? "暂停" : icon("play") + "回听这一句";
 }
 
-speakerAudio.onplay = speakerAudio.onpause = renderListen;
-speakerAudio.ontimeupdate = () => {
-  if (correction && speakerAudio.currentTime >= correction.end) speakerAudio.pause();
-};
-$("#speaker-listen").onclick = () => {
-  if (!correction) return;
-  if (!speakerAudio.paused) return speakerAudio.pause();
-  speakerAudio.currentTime = correction.start;
-  speakerAudio.play().catch((e) => {
-    if (e.name !== "AbortError") toast("播放失败，请检查音频文件。");
-  });
-};
+$("#speaker-listen").onclick = () => correction && speakerPlayback.toggle();
 $("#speaker-register").onclick = () => {
   if (!familyEnabled() || !correction) return;
   const line = data.lines.find((l) => l.id === correction.id);
   if (line) {
-    speakerAudio.pause();
+    speakerPlayback.pause();
     memberManager.open(line);
   }
 };
+function chooseMember(member) {
+  if (!correction) return;
+  correction.chosen = member;
+  if (member) $("#speaker-name").value = member.name;
+  for (const b of $("#speaker-members").querySelectorAll("[data-member-id]"))
+    b.setAttribute("aria-pressed", String(Number(b.dataset.memberId) === member?.id));
+}
+$("#speaker-members").onclick = (event) => {
+  const b = event.target.closest("[data-member-id]");
+  if (correction && b) chooseMember(correction.members.find((m) => m.id === Number(b.dataset.memberId)));
+};
+$("#speaker-name").oninput = () => chooseMember(null);
 $("#speaker-options").onclick = (event) => {
   const b = event.target.closest("[data-label]");
-  if (b) $("#speaker-name").value = b.dataset.label;
+  if (b) {
+    chooseMember(null);
+    $("#speaker-name").value = b.dataset.label;
+  }
 };
 speakerPanel.onclose = () => {
   correction = null;
-  clearAudio(speakerAudio);
+  speakerPlayback.clear();
   $("#speaker-name").value = "";
   $("#speaker-quote").textContent = "";
   $("#speaker-options").replaceChildren();
+  $("#speaker-members").replaceChildren();
 };
 async function saveSpeaker(label) {
   const submit = $("#save-speaker"),
@@ -283,7 +299,8 @@ async function saveSpeaker(label) {
   submit.disabled = undo.disabled = true;
   const editing = correction;
   try {
-    await api(`line/${editing.id}/speaker`, { label });
+    const member = editing.chosen;
+    await api(`line/${editing.id}/speaker`, member && member.name === label ? { member_id: member.id } : { label });
     if (correction === editing) speakerPanel.close();
     if (data) await load(data.day);
     toast(label ? "已更正这句话的讲话人。" : "已恢复自动判断。");
@@ -297,6 +314,6 @@ $("#speaker-form").onsubmit = (e) => {
   e.preventDefault();
   const value = $("#speaker-name").value.trim();
   if (!value) return toast("请选择讲话人或输入称呼。");
-  saveSpeaker(value);
+  return saveSpeaker(value);
 };
 $("#undo-speaker").onclick = () => saveSpeaker("");

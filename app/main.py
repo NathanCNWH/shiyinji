@@ -9,6 +9,7 @@ import time
 from contextlib import asynccontextmanager
 from datetime import date, datetime
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Form, HTTPException, Request, Response, UploadFile
@@ -19,12 +20,17 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.gzip import GZipMiddleware
 
 from . import (
+    cloud,
     compare,
     devices,
     diary_ext,
     jobs,
     local_asr,
+    member_backfill,
     members,
+    playback,
+    records,
+    retention,
     review,
     speakers,
     storage,
@@ -50,16 +56,30 @@ def application(root=None, worker=True):
         state.sessions = {}
         state.attempts = {}
         event = threading.Event()
-        t = threading.Thread(target=jobs.loop, args=(state.store, event), daemon=True)
+        threads = []
         if worker:
+            retention.initialize(state.store)
+            member_backfill.initialize(state.store)
             with state.store.db() as db:
                 review.queue_previous_conversations(db)
-            t.start()
-        yield
-        event.set()
-        if worker:
-            t.join(timeout=4)
-            local_asr.shutdown()
+            for lane in ("voice", "review", "daily"):
+                thread = threading.Thread(
+                    name=f"diary-{lane}",
+                    target=jobs.loop,
+                    args=(state.store, event, lane),
+                    daemon=True,
+                )
+                thread.start()
+                threads.append(thread)
+        try:
+            yield
+        finally:
+            event.set()
+            if worker:
+                local_asr.shutdown()
+            deadline = time.monotonic() + 4
+            for thread in threads:
+                thread.join(timeout=max(0, deadline - time.monotonic()))
 
     app = FastAPI(lifespan=lifespan, openapi_url=None, docs_url=None, redoc_url=None)
     app.add_middleware(GZipMiddleware, minimum_size=2048, compresslevel=3)
@@ -128,7 +148,12 @@ def application(root=None, worker=True):
         with store().db() as db:
             db.execute("SELECT 1")
         return JSONResponse(
-            {"status": "ok" if ff else "missing_ffmpeg", "version": "0.7.0"},
+            {
+                "status": "ok" if ff else "missing_ffmpeg",
+                "version": "0.13.0",
+                "voice_route": local_asr.route(),
+                "voice_compute": local_asr.status(),
+            },
             200 if ff else 503,
         )
 
@@ -306,7 +331,13 @@ def application(root=None, worker=True):
     review.install(app, store)
 
     @app.get("/api/audio/{cid}/{mode}")
-    def serve(cid: str, mode: str):
+    def serve(
+        cid: str,
+        mode: str,
+        request: Request,
+        enhance: bool = False,
+        format: Literal["wav", "mp3"] = "wav",
+    ):
         with store().db() as db:
             if mode == "highlight":
                 row = db.execute(
@@ -331,11 +362,22 @@ def application(root=None, worker=True):
                 path = None
         if not path or not path.is_file():
             fail("找不到对应音频。", 404)
-        return FileResponse(path, media_type="audio/wav")
+        if mode == "clean" and (enhance or format == "mp3"):
+            try:
+                path = review._clean_path(store(), row)
+            except cloud.CloudError:
+                fail("找不到对应音频。", 404)
+        return playback.listen(
+            request, path, enhance=mode == "clean" and enhance, compact=format == "mp3"
+        )
 
     @app.get("/api/day")
-    def get_day(day: date | None = None):
+    def get_day(day: date | None = None, view: str = "full"):
         d = day or now().date()
+        if view == "summary":
+            return records.summary(store(), d)
+        if view != "full":
+            fail("不支持的日记视图。", 422)
         a, b = bounds(d)
         cfg = store().config()
         with store().db() as db:
@@ -343,9 +385,7 @@ def application(root=None, worker=True):
             def rows(query, *args):
                 return [dict(r) for r in db.execute(query, args)]
 
-            days = rows("""SELECT date(start_ms/1000,'unixepoch','+8 hours') AS day FROM recordings
-                UNION SELECT date(start_ms/1000,'unixepoch','+8 hours') FROM clips
-                UNION SELECT date(start_ms/1000,'unixepoch','+8 hours') FROM lines ORDER BY day DESC""")
+            days = records.calendar(db)
             recs = rows(
                 """SELECT id,name,start_ms,state,error,mode,raw_ms FROM recordings
                 WHERE (start_ms>=? AND start_ms<?) OR id IN (SELECT parent FROM clips WHERE end_ms>? AND start_ms<?)
@@ -359,8 +399,7 @@ def application(root=None, worker=True):
                 """SELECT c.id,c.parent,c.start_ms,c.end_ms,c.done,c.original<>'' AS has_original,
                 CASE WHEN t.clip IS NULL THEN 'qwen' ELSE 'local' END AS engine,
                 COALESCE(j.state,'') AS speaker_state,COALESCE(j.error,'') AS speaker_error,
-                (SELECT COUNT(*) FROM lines l WHERE l.clip=c.id AND l.id NOT IN (SELECT line_id FROM line_deletions)) AS line_count,
-                x.deleted_at AS removed_at
+                x.deleted_at AS removed_at, c.clean<>'' AS has_file
                 FROM clips c LEFT JOIN local_transcripts t ON t.clip=c.id
                 LEFT JOIN speaker_jobs j ON j.clip=c.id LEFT JOIN clip_deletions x ON x.clip=c.id
                 WHERE c.end_ms>? AND c.start_ms<? ORDER BY c.start_ms,c.id""",
@@ -370,21 +409,28 @@ def application(root=None, worker=True):
             # Bound by the exact recorded clip, independent of upload order or session grouping.
             names = {r["id"]: r["name"] for r in recs}
             groups = speakers._groups(db, d.isoformat())
+            counts = records.clip_counts(db, a, b)
+            cutoff = retention.cutoff()
+            removed_parents = set()
             hidden_clips = []
             for c in clips:
+                c["line_count"] = counts.get(c["id"], (0, 0, 0))[1]
+                has_file = c.pop("has_file")
                 c["visible_line_count"] = c["line_count"]
                 c["session_id"] = (
                     d.isoformat() + "/" + groups.get(c["id"], [c["id"]])[0]
                 )
                 if c["removed_at"] is not None:
-                    hidden_clips.append({**c, "name": names.get(c["parent"], "录音")})
+                    removed_parents.add(c["parent"])
+                    if has_file and c["removed_at"] > cutoff:
+                        hidden_clips.append(
+                            {**c, "name": names.get(c["parent"], "录音")}
+                        )
             hidden_clips.sort(
                 key=lambda h: (h["removed_at"], h["start_ms"]), reverse=True
             )
             clips = [c for c in clips if c["removed_at"] is None]
-            hidden_only = {c["parent"] for c in hidden_clips} - {
-                c["parent"] for c in clips
-            }
+            hidden_only = removed_parents - {c["parent"] for c in clips}
             recs = [r for r in recs if r["id"] not in hidden_only]
             lines = rows(
                 "SELECT * FROM lines WHERE start_ms>=? AND start_ms<? AND id NOT IN (SELECT line_id FROM line_deletions) AND clip NOT IN (SELECT clip FROM clip_deletions) ORDER BY start_ms,id",
@@ -407,14 +453,19 @@ def application(root=None, worker=True):
             review.decorate_lines(db, lines)
             speakers.annotate(db, lines)
             review.decorate(db, clips, highlights)
+            from .highlights import decorate as decorate_highlights
+
+            decorate_highlights(db, highlights)
             daily = rows("SELECT * FROM daily WHERE day=?", d.isoformat())
         diary_ext.waveforms(store(), highlights)
         return {
             "lan": bool(store().lan_host),
             "day": d.isoformat(),
             "today": now().date().isoformat(),
-            "days": [r["day"] for r in days],
-            "asr": local_asr.available(),
+            "days": days,
+            "asr": local_asr.configured(),
+            "voice_route": local_asr.route(),
+            "voice_compute": local_asr.status(),
             "cloud_asr": bool(cfg["DASHSCOPE_API_KEY"]),
             "family": True,
             "speaker_ready": speakers.available(),
@@ -430,6 +481,7 @@ def application(root=None, worker=True):
             "highlights": highlights,
         }
 
+    records.install(app, store)
     devices.install(app, store, lock, ingest)
     compare.install(app, store)
     members.install(app, store)

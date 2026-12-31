@@ -9,6 +9,8 @@ import android.os.SystemClock;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.Arrays;
+import com.konovalov.vad.webrtc.VadWebRTC;
 
 /** One explicitly started microphone session. All callbacks run on its worker thread. */
 public final class AudioEngine {
@@ -70,8 +72,26 @@ public final class AudioEngine {
             final long epoch = System.currentTimeMillis();
             final long startTick = SystemClock.elapsedRealtime();
             final String mode = "MIC";
-            clips = new PcmRecorder(dir, true, epoch,
-                    (file, time) -> callback.onClip(file, time, mode));
+            final VadWebRTC vad;
+            try {
+                vad = new VadWebRTC();
+            } catch (LinkageError unavailable) {
+                throw new IOException("无法加载离线人声检测组件，请重新安装完整更新包", unavailable);
+            }
+            PcmRecorder.SpeechDetector detector = new PcmRecorder.SpeechDetector() {
+                private final short[] last = new short[320];
+                public boolean isSpeech(short[] frame, int count) {
+                    if (count == 320) return vad.isSpeech(frame);
+                    Arrays.fill(last, (short) 0);
+                    System.arraycopy(frame, 0, last, 0, count);
+                    return vad.isSpeech(last);
+                }
+                public void close() { vad.close(); }
+            };
+            try {
+                clips = new PcmRecorder(dir, true, epoch,
+                        (file, time) -> callback.onClip(file, time, mode), detector);
+            } catch (Exception e) { detector.close(); throw e; }
             callback.onMode(mode);
             short[] block = new short[RATE / 4];
             long lastData = startTick, nextLevel = startTick, nextCheck = startTick + 1000;

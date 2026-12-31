@@ -5,10 +5,12 @@ import re
 import pytest
 
 from app import external_db as db
+from app import members
 from app.storage import StorageError
 from app.store import schema
 
-TARGET = schema()
+CURRENT = schema()
+TARGET = CURRENT.removesuffix(members.IDENTITY_SCHEMA)
 OLD = re.sub(r"CREATE TABLE IF NOT EXISTS clip_deletions\s*\([^;]+;", "", TARGET)
 
 
@@ -30,16 +32,18 @@ class Catalog(db.Database):
                 """SELECT name, CASE WHEN type='BIGINT' THEN 'bigint'
                      WHEN type='TEXT' THEN 'text' ELSE 'varchar' END,
                      CASE WHEN pk=1 OR "notnull"=1 THEN 'NO' ELSE 'YES' END,
-                     CASE WHEN type='VARCHAR(160)' THEN 160 END
-                     FROM pragma_table_info('clip_deletions') ORDER BY cid"""
+                     CASE WHEN type='VARCHAR(160)' THEN 160 WHEN type='VARCHAR(1024)' THEN 1024 END
+                     FROM pragma_table_info(?) ORDER BY cid""",
+                params,
             )
         if "FROM information_schema.table_constraints" in sql:
             return self.connection.execute(
-                "SELECT name FROM pragma_table_info('clip_deletions') WHERE pk=1"
+                "SELECT name FROM pragma_table_info(?) WHERE pk=1", params
             )
         if "FROM information_schema.key_column_usage" in sql:
             return self.connection.execute(
-                """SELECT "from","table","to",on_delete FROM pragma_foreign_key_list('clip_deletions')"""
+                """SELECT "from","table","to",on_delete FROM pragma_foreign_key_list(?)""",
+                params,
             )
         if sql.startswith("CREATE TABLE"):
             self.created.append(sql)
@@ -136,3 +140,60 @@ def test_failed_foreign_key_verification_does_not_advance_signature(legacy):
         legacy.upgrade(TARGET)
     legacy.verify(OLD)
     assert len(legacy.created) == 1
+
+
+@pytest.mark.parametrize("from_011", [True, False])
+def test_add_identity_tables_and_keep_existing_data(legacy, from_011):
+    assert db.layout_id(CURRENT) == db.LAYOUT_012
+    assert db.layout_id(TARGET) == db.LAYOUT_011
+    if from_011:
+        assert legacy.upgrade(TARGET)
+        legacy.execute("INSERT INTO clip_deletions VALUES('two',1234)")
+        legacy.created.clear()
+    legacy.execute("INSERT INTO speaker_manual VALUES(5,'手动称呼')")
+    legacy.connection.execute("INSERT INTO family_members(id,name) VALUES(8,'家人甲')")
+    assert legacy.upgrade(CURRENT)
+    assert len(legacy.created) == (2 if from_011 else 3)
+    assert (
+        "member_roles" in legacy.created[-2] and "manual_members" in legacy.created[-1]
+    )
+    legacy.recover(CURRENT)
+    assert not legacy.upgrade(CURRENT)
+    assert (
+        legacy.execute("SELECT label FROM speaker_manual").fetchone()[0] == "手动称呼"
+    )
+    if from_011:
+        assert legacy.execute("SELECT * FROM clip_deletions").fetchall() == [
+            ("two", 1234)
+        ]
+    legacy.execute("INSERT INTO member_roles(member_id,role_code) VALUES(8,'孩子')")
+    legacy.execute("INSERT INTO manual_members(line_id,member_id) VALUES(5,8)")
+    legacy.execute("DELETE FROM family_members WHERE id=8")
+    for table in ("member_roles", "manual_members"):
+        assert not legacy.execute(f"SELECT 1 FROM {table}").fetchone()
+    assert legacy.execute("SELECT * FROM speaker_manual").fetchall() == [
+        (5, "手动称呼")
+    ]
+    with pytest.raises(StorageError):
+        legacy.upgrade(TARGET)
+
+
+def test_identity_migration_refuses_partial_or_unknown_target(legacy):
+    assert legacy.upgrade(TARGET)
+    with pytest.raises(StorageError):
+        legacy.upgrade(CURRENT.replace("role_code TEXT", "role_code INTEGER"))
+    legacy.execute("CREATE TABLE manual_members(line_id BIGINT)")
+    with pytest.raises(StorageError, match="表清单"):
+        legacy.upgrade(CURRENT)
+    legacy.verify(TARGET)
+    assert len(legacy.created) == 2
+
+
+def test_identity_migration_does_not_sign_incomplete_install(legacy):
+    assert legacy.upgrade(TARGET)
+    legacy.bad_fk = True
+    with pytest.raises(StorageError, match="外键"):
+        legacy.upgrade(CURRENT)
+    legacy.verify(TARGET)
+    with pytest.raises(StorageError, match="表清单"):
+        legacy.upgrade(CURRENT)

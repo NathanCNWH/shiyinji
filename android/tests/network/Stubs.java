@@ -17,5 +17,13 @@ final class Transport {
   if(!allowed.contains(url)||!url.startsWith("http://127.0.0.1:"))throw new IOException("Only test servers allowed");
   return url;
  }
- static SharedPreferences pref(Context c){return (k,fallback)->fallback;}
+ static Boolean enhance;
+ static SharedPreferences pref(Context c){
+  return new SharedPreferences(){
+   public String getString(String key,String fallback){return fallback;}
+   public boolean getBoolean(String key,boolean fallback){
+    return MobileApi.ENHANCE.equals(key)&&enhance!=null ? enhance : fallback;
+   }
+  };
+ }
 }

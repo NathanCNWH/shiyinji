@@ -82,6 +82,9 @@ if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Unexpected APK version name' 
 $apk = Join-Path $out "VoiceDiary-$version.apk"
 $manifestXml = ([xml](Get-Content -LiteralPath $manifest -Raw -Encoding UTF8)).DocumentElement
 $assets = New-Item -ItemType Directory -Path (Join-Path $stage 'assets')
+foreach ($notice in @('LICENSE.md','LICENSE.upstream','README.md')) {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot "vendor\webrtc-vad\$notice") -Destination (Join-Path $assets.FullName "webrtc-vad-$notice")
+}
 $update = [ordered]@{
     package = $manifestXml.GetAttribute('package')
     version_name = $version
@@ -105,6 +108,11 @@ try {
     if (!$dexFiles.Count) { throw 'D8 generated no dex files.' }
     foreach ($item in $dexFiles) {
         [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,$item.FullName,$item.Name,[IO.Compression.CompressionLevel]::Optimal) | Out-Null
+    }
+    foreach ($abi in @('arm64-v8a','armeabi-v7a','x86','x86_64')) {
+        $library = Join-Path $PSScriptRoot "vendor\webrtc-vad\$abi\libvad_jni.so"
+        if (!(Test-Path -LiteralPath $library -PathType Leaf)) { throw "Missing VAD library for $abi" }
+        [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,$library,"lib/$abi/libvad_jni.so",[IO.Compression.CompressionLevel]::Optimal) | Out-Null
     }
 } finally { $archive.Dispose() }
 Invoke-BuildTool $zipalign @('-f','4',$raw,$aligned)

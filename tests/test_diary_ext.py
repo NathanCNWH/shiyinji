@@ -7,7 +7,7 @@ from io import BytesIO
 import pytest
 from fastapi.testclient import TestClient
 
-from app import cloud, diary_ext, jobs, local_asr, main, speakers
+from app import cloud, diary_ext, jobs, local_asr, main, remote_voice, speakers
 from app.store import TZ
 
 P = "/api/device/diary/"
@@ -39,7 +39,9 @@ def choose(rows, *_):
 @pytest.fixture
 def handset(tmp_path, monkeypatch):
     monkeypatch.setenv("DIARY_LAN_HOST", "127.0.0.1")
-    monkeypatch.setattr(local_asr, "available", lambda: True)
+    monkeypatch.setattr(remote_voice, "enabled", lambda: True)
+    monkeypatch.setattr(remote_voice, "ready", lambda: True)
+    monkeypatch.setattr(remote_voice, "configured", lambda: True)
     monkeypatch.setattr(
         local_asr,
         "transcribe",
@@ -305,8 +307,13 @@ def test_hide_only_selected_clip_and_restore_preserves_manual_deletions(
     for kind in [f"line/{line2['id']}", f"clip/{first['id']}"]:
         assert c.post("/api/refine/" + kind, json={"confirm": True}).status_code == 200
     assert c.post(path + "/delete", json={"confirm": False}).status_code == 400
+    for legacy in ({"confirm": True}, {"confirm": True, "retention_days": 7}):
+        assert c.post(path + "/delete", json=legacy).status_code == 409
+    assert not read(c)["hidden_clips"]
     for _ in range(2):
-        assert c.post(path + "/delete", json={"confirm": True}).is_success
+        assert c.post(
+            path + "/delete", json={"confirm": True, "retention_days": 30}
+        ).is_success
     assert not jobs.run_one(st)
     after = read(c)
     assert [x["id"] for x in after["clips"]] == [second["id"]]
@@ -355,12 +362,32 @@ def test_clip_across_midnight_is_one_unit_and_untouched_neighbors(handset):
     other = P + "day?day=2026-12-30"
     assert today["clips"][0]["line_count"] == 2
     cid = today["clips"][0]["id"]
-    assert c.post(P + "clip/" + cid + "/delete", json={"confirm": True}).is_success
+    assert c.post(
+        P + "clip/" + cid + "/delete", json={"confirm": True, "retention_days": 30}
+    ).is_success
     for d in [read(c), c.get(other).json()]:
         assert not d["clips"] and not d["lines"] and not d["recordings"]
         assert d["hidden_clips"][0]["id"] == cid
     assert c.post(P + "clip/" + cid + "/restore", json={"confirm": True}).is_success
     assert len(read(c)["lines"]) == len(c.get(other).json()["lines"]) == 1
+
+
+def test_handset_compact_audio_only_for_authorized_requests(handset):
+    c = handset
+    upload(c)
+    first = read(c)["lines"][0]
+    for path in [f"line/{first['id']}", f"{first['clip']}/clean"]:
+        endpoint = P + "audio/" + path + "?enhance=1&format=mp3"
+        assert c.get(endpoint, headers={"Authorization": ""}).status_code == 401
+        res = c.get(endpoint)
+        assert res.status_code == 200 and res.headers["content-type"] == "audio/mpeg"
+        count = int(res.headers["content-length"])
+        assert len(res.content) == count
+        chunk = c.get(endpoint, headers={"Range": "bytes=100-431"})
+        assert chunk.status_code == 206 and chunk.content == res.content[100:432]
+        assert chunk.headers["Content-Range"] == f"bytes 100-431/{count}"
+        assert c.get(P + "audio/" + path).content.startswith(b"RIFF")
+    assert c.get(P + f"audio/{first['clip']}/original?format=mp3").status_code == 403
 
 
 def test_clip_not_ready_and_unknown_target(handset):

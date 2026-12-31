@@ -6,7 +6,7 @@ public class MediaPlayer {
  public interface OnErrorListener {boolean onError(MediaPlayer mp,int x,int y);}
  public static byte[] bytes;
  public static MediaPlayer last;
- public static boolean fail;
+ public static boolean fail,holdPreparation;
  public static int players;
  public boolean released,playing;
  private OnPreparedListener prepared;
@@ -21,10 +21,17 @@ public class MediaPlayer {
   if(fail)throw new IOException();
   try(FileInputStream stream=new FileInputStream(fd)){bytes=stream.readAllBytes();}
  }
- public void prepareAsync(){prepared.onPrepared(this);}
+ public void prepareAsync(){if(!holdPreparation)prepared.onPrepared(this);}
+ public void preparedNow(){prepared.onPrepared(this);}
  public void finish(){done.onCompletion(this);}
  public void error(){err.onError(this,1,2);}
- public int getCurrentPosition(){return 32;}
+ public static class Params {public float speed=1f;public Params setSpeed(float v){speed=v;return this;}}
+ private Params params=new Params();
+ public Params getPlaybackParams(){return params;}
+ public void setPlaybackParams(Params p){params=p;}
+ private int position=32;
+ public void seekTo(int millis){position=millis;}
+ public int getCurrentPosition(){return position;}
  public void start(){playing=true;}
  public void pause(){playing=false;}
  public boolean isPlaying(){return playing;}

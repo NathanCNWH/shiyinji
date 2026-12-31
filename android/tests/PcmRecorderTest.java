@@ -17,13 +17,15 @@ public final class PcmRecorderTest {
     private final File dir;
     private final PcmRecorder recorder;
 
-    PcmRecorderTest(boolean continuous) throws IOException {
+    PcmRecorderTest(boolean continuous) throws IOException { this(continuous, null); }
+
+    PcmRecorderTest(boolean continuous, PcmRecorder.SpeechDetector detector) throws IOException {
         dir = Files.createTempDirectory("voice-diary-pcm-test-").toFile();
         recorder = new PcmRecorder(dir, continuous, EPOCH, (file, start) -> {
             check(file.isFile() && file.getName().endsWith(".wav"), "unpublished clip");
             files.add(file);
             starts.add(start);
-        });
+        }, detector);
     }
 
     private static void check(boolean ok, String reason) {
@@ -157,6 +159,30 @@ public final class PcmRecorderTest {
         test.clean();
     }
 
+    // Boundary/ownership test with a deterministic detector, not a model-quality test.
+    private static void detectorIntegration() throws IOException {
+        final boolean[] closed = {false};
+        PcmRecorder.SpeechDetector detector = new PcmRecorder.SpeechDetector() {
+            int hangover;
+            public boolean isSpeech(short[] samples, int count) {
+                boolean voice = false;
+                for (int i = 0; i < count; i++) if (Math.abs(samples[i]) > 100) { voice = true; break; }
+                if (voice) hangover = 3;
+                else if (hangover > 0) { hangover--; voice = true; }
+                return voice;
+            }
+            public void close() { closed[0] = true; }
+        };
+        short[] audio = new short[16000 * 17];
+        signal(audio, 7000, 7080, 400);
+        PcmRecorderTest test = new PcmRecorderTest(true, detector);
+        test.feed(audio, false);
+        check(closed[0], "detector not closed");
+        check(test.files.size() == 1, "short speech with hangover did not trigger");
+        test.verify(0, audio, 2000, 15140 * MS);
+        test.clean();
+    }
+
     public static void main(String[] args) throws IOException {
         manualAndCancel();
         quietRoomAndBump();
@@ -165,6 +191,7 @@ public final class PcmRecorderTest {
         continuousSplit();
         quietSpeechInFanNoise();
         stopDuringSoundSavesPartialFrame();
-        System.out.println("PcmRecorder: 7 offline scenarios passed");
+        detectorIntegration();
+        System.out.println("PcmRecorder: 8 offline scenarios passed");
     }
 }

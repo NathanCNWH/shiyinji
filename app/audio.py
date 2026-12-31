@@ -295,3 +295,39 @@ def cut(source: Path, target: Path, start_ms: int, end_ms: int) -> None:
             output.replace(target)
     except (wave.Error, EOFError, OSError) as exc:
         raise AudioError("无法导出高光片段。") from exc
+
+
+def stitch(parts: list[tuple[Path, int, int]], target: Path) -> None:
+    """Join verified clean WAV excerpts without silence for unrecorded gaps."""
+    if not parts:
+        raise AudioError("没有可导出的高光片段。")
+    if len(parts) == 1:
+        source, start, end = parts[0]
+        cut(source, target, start, end)
+        return
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+            output = Path(temp) / "joined.wav"
+            with wave.open(str(output), "wb") as out:
+                out.setparams((1, 2, RATE, 0, "NONE", ""))
+                for path, start, end in parts:
+                    if start < 0 or end <= start or path.resolve() == target.resolve():
+                        raise ValueError
+                    with wave.open(_source(path), "rb") as src:
+                        if src.getparams()[:3] != (1, 2, RATE):
+                            raise ValueError
+                        # Imported clip endpoints round up to the next millisecond.
+                        limit = src.getnframes()
+                        first, last = start * SAMPLES_PER_MS, end * SAMPLES_PER_MS
+                        if first >= limit or last - limit >= SAMPLES_PER_MS:
+                            raise ValueError
+                        src.setpos(first)
+                        count = min(limit, last) - first
+                        pcm = src.readframes(count)
+                        if len(pcm) != count * 2:
+                            raise ValueError
+                        out.writeframesraw(pcm)
+            output.replace(target)
+    except (wave.Error, EOFError, OSError, ValueError) as exc:
+        raise AudioError("高光所需的录音格式或时长不完整，已停止拼接。") from exc

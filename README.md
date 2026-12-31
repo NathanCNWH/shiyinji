@@ -1,5 +1,7 @@
 # 拾音记 · Shiyinji
 
+**网页与服务端 0.13.0 · Android 0.3.8**
+
 用一台闲置安卓手机和一台家里的电脑或 NAS，留住值得再听一遍的对话。
 
 手机检测到声音后保存片段，断网时先把录音留在本机。服务器降噪、离线转写，再按时间整理成日记。你可以搜索一句话，回听当时的录音，也可以从每日高光跳回整段对话。
@@ -8,15 +10,17 @@
 
 ## 先看效果
 
-**网页端 · 每日高光**　从当天的对话中选出几个瞬间，保留入选理由、逐句原文和音频。图中内容来自隔离环境的合成对话。
+网页和安卓都把「高光」放在第一位，「记录」放在第二位。图中使用合成演示内容，具体操作见[使用手册](docs/usage.md)。
 
-![拾音记网页端的每日高光，包含入选理由、原话、收藏和音频回听](docs/screenshots/web-highlights.png)
+**网页端 · 每日高光**　展开卡片查看原话，拖动波形回听，也可直接跳回对应的对话记录。
 
-**移动端 · 四个常用页面**　以下是 Android V4 交互原型截图，展示页面布局和操作流程。仓库中的安卓客户端使用原生 Java 实现。
+![拾音记网页端的每日高光，展示每日高光列表、波形与当天目录](docs/screenshots/web-highlights.png)
+
+**移动端 · 四个常用页面**　以下为第三版交互样稿截图。仓库中的安卓客户端使用原生 Java 实现。
 
 | 高光 | 记录 | 录音 | 设置 |
 |:---:|:---:|:---:|:---:|
-| <img src="docs/screenshots/android-highlights.png" alt="当天高光列表与连续播放" width="205"> | <img src="docs/screenshots/android-records.png" alt="展开会话，查看讲话人、时间和单句播放" width="205"> | <img src="docs/screenshots/android-recording.png" alt="常驻收音、音量和上传状态" width="205"> | <img src="docs/screenshots/android-settings.png" alt="服务器、成员、整理频率和存储设置" width="205"> |
+| <img src="docs/screenshots/android-highlights.png" alt="当天高光列表与连续播放" width="205"> | <img src="docs/screenshots/android-records.png" alt="按时间连续查看每句话和讲话人，点正文回听" width="205"> | <img src="docs/screenshots/android-recording.png" alt="常驻收音、音量和上传状态" width="205"> | <img src="docs/screenshots/android-settings.png" alt="服务器、成员、整理频率和存储设置" width="205"> |
 
 ### 从一句话回到当时
 
@@ -26,22 +30,23 @@
 |:---:|:---:|:---:|
 | [![逐句时间轴与回听](docs/screenshots/web-records.png)](docs/screenshots/web-records.png) | [![核对起止时间、编辑文字、按需重新转写](docs/screenshots/web-sentence.png)](docs/screenshots/web-sentence.png) | [![管理家庭成员与已确认的声音样本](docs/screenshots/web-family.png)](docs/screenshots/web-family.png) |
 
-- **常驻收音**　保留声音出现前约 5 秒和结束后约 8 秒。连续说话时约 3 分钟切一段，上传有回执才清理手机副本。
-- **离线初稿**　用 FFmpeg 降噪，Qwen3-ASR 0.6B INT8 在服务器 CPU 上转写。点击播放键只听当前句，点文字可直接校对。
-- **讲话人匹配**　用 CAM++ 关联同一场对话中的讲话人。经本人同意登记样本后，可在新录音中跨天匹配。拿不准的语句可人工更正。
-- **按需整理**　每天定点或按 1、3、6、12 小时间隔筛选高光。文字模型选择原句范围，程序按真实时间戳提取片段。
-- **可撤销的移除**　单句和整段分别处理。恢复一个片段时，先前单独移除的句子仍然隐藏。音频和既有高光会保留。
+- **高光**　先看一句话介绍，点卡片空白展开原对话。拖动波形定位，跳回对应记录，或单独从高光列表移除。原录音和已收藏的高光仍保留。
+- **记录**　按当天的发言时间连续阅读，每批取 100 句，滚动时提前读取前后相邻批次的文字。可按关键词或讲话人筛选。点原话试听，点铅笔校对，点文件标签处理整段。预取不会下载音频。
+- **录音**　安卓在设备上检测人声，断网后继续保留待传录音，收到上传回执再清理手机副本。服务器用 FFmpeg 降噪，默认在本机 CPU 上运行 Qwen3-ASR 0.6B INT8。
+- **家庭成员**　单句指定成员与登记声纹样本分开操作。可给成员设置角色，使用 CAM++ 按天或跨日期核对历史自动归属。
+- **隐藏和回收站**　单句隐藏后可恢复。整段移入回收站，满 30 天自动清理该段录音文件。旧版升级前请先阅读[保留规则与升级说明](docs/storage.md#从旧版升级)。
 
 ## 数据会去哪里
 
 | 操作 | 处理位置 | 发送内容 |
 |---|---|---|
 | 录音、补传 | 手机 → 已配对的私有服务器 | 录音片段和设备状态 |
-| 降噪、初次转写、讲话人匹配 | 私有服务器 | 无需外部语音服务 |
-| 每日高光，可选 | 你配置的文字模型 | 逐句文字、时间和经过处理的讲话人标签 |
+| 降噪、默认离线转写、讲话人匹配 | 私有服务器 | 由本地模型处理 |
+| 私网转写，可选 | 日记服务器 → 专用转发器 → 你设置的语音服务 | 降噪后的语音窗口，最长 18 秒 |
+| 每日高光，可选 | 你配置的文字模型 | 逐句文字、时间、句子编号、人物代号和已设置的家庭角色 |
 | 千问 3.1 复转，可选 | 阿里云百炼 | 手动确认的单句、片段或高光音频 |
 
-录音和登记声音样本前，请先征得相关人员同意。即使替换了已知称呼，转写正文仍可能包含个人信息。若只希望在本地处理，可以留空外部模型配置。应用仅适合受信任的内网或私人 VPN，避免将服务直接暴露到公网。
+录音和登记声音样本前，请先征得相关人员同意。即使替换了已知称呼，转写正文仍可能包含个人信息。只做离线初转时，请勿设置语音转发、外部文字模型或百炼密钥。应用仅适合受信任的内网或私人 VPN，避免将服务直接暴露到公网。
 
 ## 快速开始
 
@@ -72,11 +77,11 @@ python -m pip install -r requirements.txt
 python -m uvicorn app.main:app --host 127.0.0.1 --port 18776 --no-access-log
 ```
 
-直接运行时默认数据目录是 `data/`。服务使用单个后台工作队列，请保持单进程、单 worker。
+直接运行时默认数据目录是 `data/`。语音转写、讲话人处理和高光整理分别调度。请保持一个服务进程、一个 Uvicorn worker，以免重复消费任务。
 
 ### 3. 连接安卓手机
 
-1. 按 [安卓构建说明](android/BUILD.md) 用自己的签名构建 APK。后续升级请保留同一份签名。
+1. 按 [安卓构建说明](android/BUILD.md) 用自己的签名构建 APK。后续升级请保留同一份签名。使用 Compose 时将签名包放在 `deploy/updates/family-voice-diary.apk`，应用可在设置里检查更新。
 2. 使用 Docker 时，将 `DIARY_BIND` 设成服务器的私网 IPv4 后重新运行 Compose。直接运行时将 `--host` 调整为对应私网地址。端口保持 `18776`。手机和服务器需要可以互相访问。
 3. 用该私网地址打开网页，在「手机录音」中生成配对码。把地址和配对码一起粘贴进 App。允许手机查看日记后，就可以从 App 直接查阅服务器上的内容。
 4. 到「录音」页手动开始常驻收音，按提示授予麦克风与通知权限。先用一段获准的测试对话检查锁屏、补传和回听。
@@ -89,6 +94,8 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 18776 --no-access-log
 |---|---|
 | `DATA_DIR` | 数据库与私有配置所在目录 |
 | `DIARY_LOCAL_ASR_ROOT` | 离线模型和推理环境根目录 |
+| `DIARY_VOICE_CONFIG` | 可选的[语音转发配置文件](tools/README.md)，默认不设置 |
+| `DIARY_ASR_CONCURRENCY` | 仅转发模式使用，同时发送 1 至 20 个语音窗口 |
 | `DASHSCOPE_API_KEY` | 可选的百炼语音复转 |
 | `LLM_BASE_URL`、`LLM_MODEL`、`LLM_API_KEY` | 主用文字模型 |
 | `LLM_FALLBACK_*` | 备用文字模型 |
@@ -104,7 +111,7 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 18776 --no-access-log
 | `app/` | FastAPI 服务、音频处理、转写、成员匹配与持久化 |
 | `app/static/` | 直接由服务端提供的网页 |
 | `deploy/` | Docker Compose 示例 |
-| `tools/` | 可选的私网文字模型转发器 |
+| `tools/` | 可选的私网文字和语音转发器 |
 | `tests/` | 服务端和网页回归测试 |
 
 ```bash
@@ -118,3 +125,5 @@ Android 端的离线测试与真机检查见 [android/BUILD.md](android/BUILD.md
 ## 致谢
 
 部分百炼文件转写逻辑改编自 [AllDayRec](https://github.com/suyiiyii/alldayrec)，保留了[第三方许可声明](THIRD_PARTY_NOTICES.md)。离线语音处理使用 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) 和 [FFmpeg](https://ffmpeg.org/)。使用模型前，请查看对应权重的许可和使用条件。
+
+安卓人声检测使用 [android-vad 和 WebRTC VAD](android/vendor/webrtc-vad/README.md)。四种 ABI 的原生库和对应许可随安卓构建一起打包。

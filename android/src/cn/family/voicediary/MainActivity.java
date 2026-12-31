@@ -35,7 +35,12 @@ public class MainActivity extends Activity {
     private boolean resumed;
 
     @Override protected void onCreate(Bundle saved) {
+        boolean night=Transport.pref(this).getBoolean("diary-night",false);
+        setTheme(night?android.R.style.Theme_Material_NoActionBar:R.style.DiaryTheme);
         super.onCreate(saved);
+        DiaryWidgets.appearance(night);
+        getWindow().setStatusBarColor(PAGE);
+        getWindow().setNavigationBarColor(PAGE);
         api = new MobileApi(this);
         updater = new DiaryUpdater(this);
         settings = new DiarySettings(this);
@@ -51,7 +56,7 @@ public class MainActivity extends Activity {
                     i.getSystemWindowInsetRight(), i.getSystemWindowInsetBottom());
             return i;
         });
-        getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+        getWindow().getDecorView().setSystemUiVisibility(night?0:View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
                 | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
         container = new FrameLayout(this);
         shell.addView(container, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -69,19 +74,19 @@ public class MainActivity extends Activity {
 
     private LinearLayout navigation() {
         LinearLayout nav = row(this);
-        nav.setPadding(dp(this, 8), dp(this, 5), dp(this, 8), dp(this, 5));
-        nav.setBackgroundColor(0xfffcfdfb);
+        nav.setPadding(dp(this, 4), dp(this, 3), dp(this, 4), dp(this, 3));
+        nav.setBackgroundColor(WHITE);
         for (int i = 0; i < tabs.length; i++) {
             final int index = i;
             LinearLayout item = tabs[i] = column(this);
             item.setGravity(Gravity.CENTER);
-            item.setMinimumHeight(dp(this, 66));
+            item.setMinimumHeight(dp(this, 52));
             item.setContentDescription(titles[i]);
             item.setFocusable(true);
             item.setOnClickListener(v -> tab(index));
-            Symbol icon = icons[i] = new Symbol(this, i);
-            item.addView(icon, dp(this, 58), dp(this, 33));
-            TextView label = labels[i] = text(this, titles[i], 13, GREY, false);
+            Symbol icon = icons[i] = new Symbol(this, i).size(21);
+            item.addView(icon, dp(this, 52), dp(this, 29));
+            TextView label = labels[i] = text(this, titles[i], 12, GREY, true);
             label.setGravity(Gravity.CENTER);
             add(item, label, 2);
             nav.addView(item, new LinearLayout.LayoutParams(0, -2, 1));
@@ -114,12 +119,12 @@ public class MainActivity extends Activity {
         container.addView(view, new FrameLayout.LayoutParams(-1, -1));
         for (int i = 0; i < tabs.length; i++) {
             boolean current = index == i;
-            int tint = current ? 0xff104f40 : 0xff52645d;
+            int tint = current ? GREEN : GREY;
             tabs[i].setSelected(current);
             icons[i].setBackground(round(this, current ? MINT : 0x00000000, 20));
             icons[i].tint(tint);
             labels[i].setTextColor(tint);
-            labels[i].setTypeface(current ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            labels[i].setTypeface(Typeface.DEFAULT_BOLD);
         }
         refresh();
     }
@@ -198,6 +203,7 @@ public class MainActivity extends Activity {
         if (!Transport.switching && !servers.applying && observed != ServerBook.current(this))
             serverChanged();
         pages.onResume();
+        settings.onResume();
         refresh();
     }
 
@@ -214,6 +220,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onStop() {
         pages.onStop();
+        settings.onStop();
         api.stop();
         super.onStop();
     }

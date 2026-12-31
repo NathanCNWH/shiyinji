@@ -12,7 +12,7 @@ from datetime import timedelta
 
 from fastapi import HTTPException, Request
 
-from . import devices, review
+from . import devices, retention, review
 from .store import bounds
 
 SCHEMA = """
@@ -31,9 +31,12 @@ CREATE TABLE IF NOT EXISTS clip_deletions(clip TEXT PRIMARY KEY REFERENCES clips
 PREFIX = "/api/device/diary/"
 # A paired recorder can never fetch API keys, re-pair other devices or edit access.
 GET = re.compile(
-    r"(?:android/latest|day|members|handset|favorites|preferences|storage|audio/(?:line/[0-9]+|[a-f0-9-]+/(?:clean|highlight)))"
+    r"timeline|"
+    r"(?:android/latest|day(?:/status)?|records(?:/lines)?|trash|hidden|members|handset|favorites|preferences|storage|audio/(?:line/[0-9]+|[a-f0-9-]+/(?:clean|highlight)))"
 )
 POST = re.compile(
+    r"line/[0-9]+/mark|highlight/[a-f0-9]+/remove|refine/clip/[a-f0-9-]+|"
+    r"members/rematch|"
     r"(?:clip/[a-f0-9-]+/(?:delete|restore)|retry/[a-f0-9]+|handset|preferences|storage(?:/check)?|day/\d{4}-\d\d-\d\d/run|line/[0-9]+/(?:text|speaker|delete|restore)|highlight/[a-f0-9]+/favorite|refine/(?:line/[0-9]+|highlight/[a-f0-9]+)|members(?:/[0-9]+(?:/delete|/samples(?:/[0-9]+/remove)?)?)?|speakers/[a-f0-9-]+)"
 )
 
@@ -209,6 +212,9 @@ def install(app, store):
                 )
             ]
             review.decorate(db, [], items)
+            from .highlights import decorate as decorate_highlights
+
+            decorate_highlights(db, items)
         waveforms(store(), items)
         return {"highlights": items}
 
@@ -243,11 +249,28 @@ def install(app, store):
             raise HTTPException(400, "请确认选中的录音片段。")
         with store().db() as db:
             db.execute("BEGIN IMMEDIATE")
-            clip = db.execute("SELECT done FROM clips WHERE id=?", (cid,)).fetchone()
+            clip = db.execute(
+                """SELECT c.done,c.parent,c.clean,c.original,x.deleted_at
+                   FROM clips c LEFT JOIN clip_deletions x ON x.clip=c.id
+                   WHERE c.id=?""",
+                (cid,),
+            ).fetchone()
             if not clip:
                 raise HTTPException(404, "找不到这段录音。")
+            removed = clip["deleted_at"]
+            if removed is not None and (removed == 0 or removed <= retention.cutoff()):
+                raise HTTPException(410, "这段录音已过保留期，无法恢复。")
             if hide and not clip["done"]:
                 raise HTTPException(409, "请等待这段录音处理完成后再移除。")
+            # Pre-0.9 clients promise to retain the file indefinitely.
+            if hide and (
+                type(body.get("retention_days")) is not int
+                or body["retention_days"] != 30
+            ):
+                raise HTTPException(
+                    409,
+                    "新版回收站将在 30 天后清理音频。请刷新网页或更新安卓应用后重新确认。",
+                )
             if hide:
                 # One tombstone per clip, separate from earlier per-sentence decisions.
                 db.execute(
@@ -268,7 +291,11 @@ def install(app, store):
                     "DELETE FROM speaker_jobs WHERE clip=? AND state='queued'", (cid,)
                 )
                 db.execute("DELETE FROM member_rematch WHERE clip=?", (cid,))
-            else:
+            elif removed is not None:
+                if not retention.restorable(store().root, clip):
+                    raise HTTPException(
+                        409, "录音文件缺失或不可用，请检查存储后再恢复。"
+                    )
                 db.execute("DELETE FROM clip_deletions WHERE clip=?", (cid,))
         return {"ok": True}
 

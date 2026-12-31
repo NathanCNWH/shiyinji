@@ -1,4 +1,4 @@
-"""Offline Qwen3-ASR transcriber. Offsets always refer to real source PCM."""
+"""Offline Qwen3-ASR by default, with an opt-in private relay. Offsets always refer to real source PCM."""
 
 import atexit
 import json
@@ -8,11 +8,13 @@ import subprocess
 import threading
 import wave
 from array import array
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import suppress
 from pathlib import Path
 
 import webrtcvad
 
+from . import remote_voice
 from .asr_worker import MAX_SECONDS, MODEL_NAME, RATE
 from .cloud import CloudError
 
@@ -265,29 +267,88 @@ def _infer(root, pcm, spans):
         return result
 
 
-def transcribe(path: Path) -> list[dict]:
-    """Decode a 16 kHz mono WAV locally. Only PCM enters the child process."""
-    if not available():
-        raise CloudError(_MISSING)
+def read_pcm(path):
     try:
         if str(path).startswith(("\\\\", "//")):
             raise ValueError
         with wave.open(str(path), "rb") as source:
             if source.getparams()[:3] != (1, 2, RATE):
-                raise CloudError("本地千问需要 16 kHz、16 位、单声道 WAV。")
+                raise CloudError("Qwen3 转写需要 16 kHz、16 位、单声道 WAV。")
             frames = source.getnframes()
             if frames > 300 * RATE:
-                raise CloudError("本地千问单个片段超过 5 分钟，请先切段。")
+                raise CloudError("Qwen3 转写单个片段超过 5 分钟，请先切段。")
             pcm = source.readframes(frames)
             if len(pcm) != 2 * frames:
                 raise EOFError
+            return pcm
     except (OSError, EOFError, wave.Error, ValueError):
-        raise CloudError("无法读取本地转写音频，请检查 WAV 文件是否完整。") from None
+        raise CloudError("无法读取降噪音频，请检查 WAV 文件是否完整。") from None
+
+
+def _concurrency():
     try:
-        pcm, floor = _prepare(pcm)
-        spans = list(_windows(pcm, floor))
-        return _infer(_root(), pcm, spans) if spans else []
+        return max(1, min(20, int(os.getenv("DIARY_ASR_CONCURRENCY", "20"))))
+    except ValueError:
+        return 1
+
+
+
+def route():
+    return "relay" if remote_voice.enabled() else "local"
+
+
+def configured():
+    return remote_voice.configured() if remote_voice.enabled() else available()
+
+
+def status():
+    if remote_voice.enabled():
+        return remote_voice.status()
+    return "local" if available() else "waiting"
+
+
+def transcribe(path: Path) -> list[dict]:
+    """Only an explicitly configured relay may receive audio. Never switch on failure."""
+    relay = remote_voice.enabled()
+    if not relay and not available():
+        raise CloudError(_MISSING)
+    pcm, floor = _prepare(read_pcm(path))
+    spans = list(_windows(pcm, floor))
+    if not spans:
+        return []
+    if relay:
+        return _relay(pcm, spans)
+    try:
+        return _infer(_root(), pcm, spans)
     except CloudError:
         raise
     except Exception:  # noqa: BLE001 - do not leak paths or native diagnostics
         raise CloudError(_FAILED) from None
+
+
+def _relay(pcm, spans):
+    limit = min(_concurrency(), len(spans))
+    pending = {}
+    texts = [""] * len(spans)
+    with remote_voice.relay_client() as client, ThreadPoolExecutor(limit) as pool:
+        for i, (start, end) in enumerate(spans):
+            if len(pending) == limit:
+                # Refill as requests finish, even if the oldest is still busy.
+                # On error, stop submitting and drain before closing the client.
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for completed in done:
+                    texts[pending.pop(completed)] = completed.result()
+            future = pool.submit(remote_voice.transcribe, pcm[start:end], client=client)
+            pending[future] = i
+        for future, i in pending.items():
+            texts[i] = future.result()
+    return [
+        {
+            "text": text,
+            "start_ms": start // _BYTES_PER_MS,
+            "end_ms": (end + _BYTES_PER_MS - 1) // _BYTES_PER_MS,
+            "speaker": "未确认",
+        }
+        for (start, end), text in zip(spans, texts, strict=True)
+        if text
+    ]

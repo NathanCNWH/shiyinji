@@ -519,6 +519,18 @@ nav {
 .lead p {
   max-width: 680px;
 }
+.recap-errors {
+  color: var(--toast);
+  margin: 6px 0 10px;
+  font-size: 14px;
+}
+.recap-errors summary {
+  cursor: pointer;
+  width: fit-content;
+}
+.recap-errors .retry {
+  margin: 8px 8px 0 0;
+}
 footer {
   padding: 13px 1px;
   font-size: 12px;
@@ -631,8 +643,85 @@ dialog h3 {
   z-index: 4;
 }
 .playbar > div {
+  flex: 1;
   min-width: 0;
   max-width: 47%;
+}
+.listen-info,
+.quiet-option {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.listen-info {
+  flex-wrap: wrap;
+  min-height: 22px;
+  font-variant-numeric: tabular-nums;
+}
+.listen-info button {
+  padding: 3px 10px;
+  font-size: 13px;
+}
+.listen-info a {
+  font-size: 12px;
+  color: var(--green);
+  text-underline-offset: 3px;
+}
+.listen-info .quiet-option {
+  margin: 0 0 0 auto;
+}
+.quiet-option {
+  cursor: pointer;
+  margin: 0;
+  white-space: nowrap;
+  font-size: 13px;
+  color: var(--green);
+  min-height: 36px;
+}
+.quiet-option input[type="checkbox"] {
+  width: 17px;
+  height: 17px;
+  margin: 0;
+  padding: 0;
+  accent-color: var(--forest);
+  cursor: pointer;
+}
+#now-sub,
+.editable time small {
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+}
+.editable time small {
+  margin: 0;
+}
+#audio-state:not(.warn) {
+  color: var(--green);
+}
+[data-play].playing:has(.icon) .icon {
+  display: none;
+}
+[data-play].playing:has(.icon)::before {
+  content: "";
+  box-sizing: border-box;
+  width: 11px;
+  height: 13px;
+  border-inline: 4px solid currentColor;
+}
+[data-play].loading:has(.icon)::before {
+  width: 15px;
+  height: 15px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: turning 1s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-play].loading:has(.icon)::before {
+    animation: none;
+  }
+}
+body:has(#player:not([hidden])) {
+  padding-bottom: 125px;
 }
 .playbar strong {
   display: block;
@@ -743,11 +832,12 @@ dialog h3 {
   #player {
     padding: 9px 0;
   }
-  body {
-    padding-bottom: 142px;
+  body,
+  body:has(#player:not([hidden])) {
+    padding-bottom: 175px;
   }
   #toast {
-    bottom: 130px;
+    bottom: 162px;
   }
   .clip .bar span {
     font-size: 13px;
@@ -913,6 +1003,61 @@ dialog .footnote {
   line-height: 1.7;
   max-height: 26vh;
   overflow: auto;
+}
+#speaker-family {
+  margin: 14px 0;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 12px;
+}
+#speaker-family strong {
+  font-size: 14px;
+}
+#speaker-members, #family-actions, .source-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0;
+}
+#speaker-members button {
+  background: white;
+  border: 1px solid #bfd6ca;
+  color: var(--forest);
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+#speaker-members button[aria-pressed="true"],
+#speaker-members button[aria-pressed="true"] small {
+  color: white;
+  background: var(--forest);
+}
+.source-links .plain {
+  font-size: 13px;
+  padding: 4px 8px;
+}
+.identify-status {
+  margin: 8px 0 12px;
+  padding: 9px 13px;
+  font-size: 13px;
+  color: var(--forest);
+  background: var(--mid);
+  border-radius: 10px;
+}
+.identify-button {
+  border: 1px solid #bdd6ca;
+  font-size: 14px;
+}
+#family-panel .name-row {
+  flex-wrap: wrap;
+}
+#family-panel .name-row select {
+  width: auto;
+  margin: 0;
+  max-width: 100%;
+  padding: 9px 10px;
+}
+#family-panel .name-row input {
+  min-width: min(140px,100%);
 }
 #speaker-options {
   display: flex;
@@ -1249,6 +1394,16 @@ dialog .footnote {
 #family-message {
   font-size: 14px;
 }
+#family-meter {
+  display: block;
+  width: 100%;
+  height: 9px;
+  margin: 8px 0;
+  accent-color: var(--green);
+}
+#family-counts {
+  font-variant-numeric: tabular-nums;
+}
 #family-panel .name-row input {
   margin: 0;
   flex: 1;
@@ -1382,11 +1537,80 @@ dialog .footnote {
   }
 }
 
-/* Hiding a sentence or a single segment never deletes the source audio. */
+/* A compact day search and a bounded page of recording summaries. */
+#record-search,
+.pager {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin-bottom: 16px;
+}
+#record-search input {
+  margin: 0;
+  flex: 1;
+}
+#record-search .primary {
+  padding-block: 10px;
+}
+.pager {
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  font-variant-numeric: tabular-nums;
+}
+.pager > small:first-child {
+  margin-right: auto;
+}
+.pager button,
+.pager select {
+  width: auto;
+  margin: 0;
+  padding: 7px 11px;
+  font-size: 13px;
+}
+.pager button:disabled {
+  cursor: default;
+}
+.clip .pager {
+  margin: 15px 0 0;
+}
+.clip-preview {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 7px 0 2px;
+  font-size: 14px;
+  font-weight: 400;
+  background: transparent;
+  color: var(--dark);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.clip-preview:hover {
+  color: var(--green);
+}
+.clip [aria-expanded="true"] {
+  background: var(--forest);
+  color: white;
+}
+mark {
+  color: inherit;
+  background: #ffe3a9;
+}
+.trash-view .summary,
+.trash-view .daybar,
+.trash-view #history {
+  display: none;
+}
+#tabs {
+  flex-wrap: wrap;
+  row-gap: 0;
+}
 #removed-tab {
   margin-left: auto;
 }
-#removed-count {
+#removed-count,
+#trash-count {
   min-width: 22px;
   padding: 1px 6px;
   border-radius: 14px;
@@ -1443,6 +1667,10 @@ dialog .footnote {
 .removed-item button {
   flex: none;
 }
+.removed-item .pill {
+  display: inline-block;
+  margin-top: 6px;
+}
 #remove-undo {
   display: flex;
   align-items: center;
@@ -1462,7 +1690,7 @@ dialog .footnote {
   box-shadow: 0 6px 18px #172f2a24;
 }
 body:has(#player:not([hidden])) #remove-undo {
-  bottom: 95px;
+  bottom: 113px;
 }
 #undo-remove {
   background: transparent;
@@ -1471,10 +1699,23 @@ body:has(#player:not([hidden])) #remove-undo {
 }
 @media (max-width: 700px) {
   body:has(#player:not([hidden])) #remove-undo {
-    bottom: 130px;
+    bottom: 162px;
   }
   #tabs {
-    gap: 14px;
+    gap: 0 12px;
+  }
+  .pager {
+    gap: 6px;
+  }
+  .pager button,
+  .pager select {
+    padding: 8px;
+  }
+  #record-search input {
+    font-size: 16px;
+  }
+  #record-search input::placeholder {
+    font-size: 13px;
   }
   .clip .actions:has(.delete-item) {
     width: 100%;
@@ -1496,12 +1737,22 @@ body:has(#player:not([hidden])) #remove-undo {
     padding: 9px;
   }
 }
+@media (max-width: 490px) {
+  #removed-count,
+  #trash-count {
+    display: none;
+  }
+}
 @media (max-width: 380px) {
   #tabs {
-    gap: 10px;
+    gap: 0 9px;
   }
-  #removed-count {
-    display: none;
+  .tab {
+    font-size: 13px;
+  }
+  .pager > small:first-child {
+    flex-basis: 100%;
+    text-align: right;
   }
   #delete-line {
     padding: 9px 6px;

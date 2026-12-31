@@ -23,9 +23,9 @@ import android.widget.TextView;
 
 /** Widgets shared by the microphone screen, server selector and bottom navigation. */
 final class RecorderUi {
-    static final int INK = 0xff172e28, GREY = 0xff586d63, GREEN = 0xff135f4b,
-            MINT = 0xffd3ebdf, PAGE = 0xfff7f9f5, WHITE = 0xffffffff, LINE = 0xffe2e9e3,
-            PALE = 0xffe8f2e9, CORAL = 0xffdb5139, DANGER = 0xffaa3824;
+    static int INK = 0xff182034, GREY = 0xff616c80, GREEN = 0xff3654ce,
+            MINT = 0xffeef2ff, PAGE = 0xffffffff, WHITE = 0xffffffff, LINE = 0xffe8ebf1,
+            PALE = 0xfff1f4ff, CORAL = 0xffdb5139, DANGER = 0xffaa3824;
 
     private RecorderUi() {}
 
@@ -84,7 +84,7 @@ final class RecorderUi {
         v.setTextColor(color);
         v.setMinHeight(dp(c, 48));
         v.setPadding(dp(c, 12), dp(c, 9), dp(c, 12), dp(c, 9));
-        v.setBackground(new RippleDrawable(ColorStateList.valueOf(0x2280ae9a),
+        v.setBackground(new RippleDrawable(ColorStateList.valueOf(0x223654ce),
                 round(c, fill, 15), null));
         v.setElevation(0);
         v.setStateListAnimator(null);
@@ -168,10 +168,12 @@ final class RecorderUi {
                     canvas.drawLine(15,18,21,18,pen);
                     break;
                 case 1:
-                    for (int i=5;i<=19;i+=7) {
-                        canvas.drawLine(3,i,3.6f,i,pen);
-                        canvas.drawLine(8,i,21,i,pen);
-                    }
+                    canvas.drawLine(3,5,20,5,pen);
+                    canvas.drawLine(3,12,11,12,pen);
+                    canvas.drawLine(3,19,10,19,pen);
+                    canvas.drawLine(14,11,14,19,pen);
+                    canvas.drawLine(18,9,18,21,pen);
+                    canvas.drawLine(22,12,22,18,pen);
                     break;
                 case MIC:
                     canvas.drawRoundRect(9,2,15,15,3,3,pen);

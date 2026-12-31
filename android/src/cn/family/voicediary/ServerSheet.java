@@ -78,7 +78,7 @@ final class ServerSheet {
                 a.tab(2);
             });
         } else {
-            chooser.explain("切换后将读取新服务器的日记。若有待传录音，下一步可选择保留或补传。");
+            chooser.explain("请先接入日记所在家庭网络或私人 VPN。首次使用新地址需重新配对。切换前请先核对待传录音。");
             for (String saved : Transport.saved(a)) {
                 if (!saved.equals(current)) {
                     chooser.action("切回  " + saved, MINT, GREEN, v -> prepare(saved));
@@ -112,7 +112,7 @@ final class ServerSheet {
 
     private void form(String address) {
         Sheet dialog = open(address.isEmpty() ? "配对新服务器" : "更新当前配对");
-        dialog.explain("在日记网页的「连接手机」中生成配对信息。可直接粘贴完整配对串，或分开填写。跨网络时请先连接 Tailscale。");
+        dialog.explain("请用手机可达的局域网或 Tailscale 地址打开日记网页。在「连接手机」里生成配对信息，粘贴完整配对串或分开填写。");
         EditText host = input(dialog, "服务器地址", "粘贴完整配对串或内网地址", address);
         EditText pin = input(dialog, "配对码", "地址已含 # 和 8 位码时可留空", "");
         dialog.action("核对并连接", GREEN, WHITE, v -> {
@@ -173,7 +173,7 @@ final class ServerSheet {
             String summary = String.format(Locale.ROOT, "当前待传 %d 段，共 %.2f MiB。", plan.count,
                     plan.bytes / 1048576.0);
             dialog.explain(summary + (same ? "更新成功后继续补传到这个地址。" :
-                    "只切换会让这批录音留在手机，切回原地址后继续上传。切换并补传会把这批录音发给新服务器。"));
+                    "只切换会把待传录音留给原地址。若原地址已停用，请确认新地址是同一台日记服务器，再选择切换并补传。"));
         }
         if (plan.resumeCount > 0) {
             dialog.explain("目标地址另有 " + plan.resumeCount + " 段待传，切回后会自动恢复上传。");

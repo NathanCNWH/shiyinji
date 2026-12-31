@@ -242,7 +242,7 @@ class Database:
             raise StorageError(REQUIRED)
 
     def upgrade(self, script) -> bool:
-        """Only migrate the known 0.6 layout; callers own the transaction.
+        """Only add the exact tables missing from known layouts.
 
         Use a dedicated startup connection. MySQL commits DDL independently,
         so a conflicting or partial installation is never adopted silently.
@@ -256,16 +256,28 @@ class Database:
         previous = rows[0][1]
         if previous == target:
             return False
-        if previous != LAYOUT_06 or self.engine not in ("mysql", "postgresql"):
+        if self.engine not in ("mysql", "postgresql"):
             raise StorageError(REQUIRED)
-
+        migrations = {
+            (LAYOUT_06, LAYOUT_011): ("clip_deletions",),
+            (LAYOUT_06, LAYOUT_012): (
+                "clip_deletions",
+                "member_roles",
+                "manual_members",
+            ),
+            (LAYOUT_011, LAYOUT_012): ("member_roles", "manual_members"),
+        }
+        missing = migrations.get((previous, target))
+        if not missing:
+            raise StorageError(REQUIRED)
         with schema_model(script) as model:
-            _require_clip_upgrade(self, model)
-            _tables(self, model, only="clip_deletions")
-        _verify_clip_deletions(self)
+            _require_upgrade(self, model, missing)
+            for table in missing:
+                _tables(self, model, only=table)
+                _verify_added_table(self, table)
         result = self.execute(
             "UPDATE diary_layout SET signature=? WHERE slot=1 AND signature=?",
-            (target, LAYOUT_06),
+            (target, previous),
         )
         if result.rowcount != 1:
             raise StorageError(REQUIRED)
@@ -317,11 +329,10 @@ def layout_id(script):
         return _schema_id(model)
 
 
-def _schema_id(model, omit=""):
+def _schema_id(model):
     rows = model.execute(
         """SELECT sql FROM sqlite_master WHERE sql IS NOT NULL
-           AND name NOT LIKE 'sqlite_%' AND name<>? ORDER BY name""",
-        (omit,),
+           AND name NOT LIKE 'sqlite_%' ORDER BY name""",
     )
     definition = "\n".join(" ".join(sql.split()) for (sql,) in rows)
     return hashlib.sha256(definition.encode()).hexdigest()
@@ -329,23 +340,14 @@ def _schema_id(model, omit=""):
 
 # Independently computed from version 230b89721cc1c287f0b712f51ea8a7bd295b375e.
 LAYOUT_06 = "ed5957cb0ab6d6c791a2416ffc9a59e53575f9563fd2f8a08a2ed81141c36141"
-_CLIP_SQL = (
-    "createtableclip_deletions(cliptextprimarykeyreferencesclips(id)"
-    "ondeletecascade,deleted_atintegernotnull)"
-)
+# The fingerprints include every DDL statement, so unrelated changes cannot
+# accidentally be adopted by one of the additive migrations above.
+LAYOUT_011 = "584123b69f969d0fa8876dc42ac6c5aa721411fd3d99c869ad538dc92369fc91"
+LAYOUT_012 = "1e698db02f97463db7a59d6abfed1d55526b24abc6ba77b431e11f4fa1feced7"
 
 
-def _require_clip_upgrade(db, model):
+def _require_upgrade(db, model, missing):
     """Preflight both the proposed change and the actual dedicated database."""
-    definition = model.execute(
-        "SELECT sql FROM sqlite_master WHERE type='table' AND name='clip_deletions'"
-    ).fetchone()
-    if (
-        not definition
-        or "".join(definition[0].lower().split()) != _CLIP_SQL
-        or _schema_id(model, "clip_deletions") != LAYOUT_06
-    ):
-        raise StorageError(REQUIRED)
     owner = "DATABASE()" if db.engine == "mysql" else "current_schema()"
     actual = dict(
         db.execute(
@@ -353,63 +355,87 @@ def _require_clip_upgrade(db, model):
             + owner
         )
     )
-    expected = {
-        name: "BASE TABLE" for name in tables(model) if name != "clip_deletions"
-    }
+    expected = {name: "BASE TABLE" for name in tables(model) if name not in missing}
     expected["diary_layout"] = "BASE TABLE"
     if actual != expected:
         raise StorageError("原库表清单不匹配，请检查是否已有同名表或升级曾中断。")
 
 
-def _verify_clip_deletions(db):
-    """Verify a new, empty table, its two columns, primary key and cascading FK."""
+def _verify_added_table(db, table):
+    """Verify a new, empty table, its two columns, primary key and cascading FKs."""
     mysql = db.engine == "mysql"
     owner = "DATABASE()" if mysql else "current_schema()"
+    clip = ("clip", "varchar", "NO", 160) if mysql else ("clip", "text", "NO", None)
+    role = (
+        ("role_code", "varchar", "NO", 1024)
+        if mysql
+        else ("role_code", "text", "NO", None)
+    )
+    member = ("member_id", "bigint", "NO", None)
+    profile_fk = ("member_id", "family_members", "id", "CASCADE")
+    expected, references = {
+        "clip_deletions": (
+            [clip, ("deleted_at", "bigint", "NO", None)],
+            [("clip", "clips", "id", "CASCADE")],
+        ),
+        "member_roles": ([member, role], [profile_fk]),
+        "manual_members": (
+            [("line_id", "bigint", "NO", None), member],
+            [("line_id", "speaker_manual", "line_id", "CASCADE"), profile_fk],
+        ),
+    }[table]
     columns = list(
         db.execute(
             f"""SELECT column_name,data_type,is_nullable,character_maximum_length
             FROM information_schema.columns WHERE table_schema={owner}
-            AND table_name='clip_deletions' ORDER BY ordinal_position"""
+            AND table_name=? ORDER BY ordinal_position""",
+            (table,),
         )
     )
-    clip = ("clip", "varchar", "NO", 160) if mysql else ("clip", "text", "NO", None)
-    if columns != [clip, ("deleted_at", "bigint", "NO", None)]:
-        raise StorageError("片段移除表的字段校验失败，未升级结构版本。")
+    if columns != expected:
+        raise StorageError("新增表的字段校验失败，未升级结构版本。")
     primary = list(
         db.execute(
             f"""SELECT k.column_name FROM information_schema.table_constraints t
             JOIN information_schema.key_column_usage k
             ON k.table_schema=t.table_schema AND k.table_name=t.table_name
             AND k.constraint_name=t.constraint_name
-            WHERE t.table_schema={owner} AND t.table_name='clip_deletions'
-            AND t.constraint_type='PRIMARY KEY'"""
+            WHERE t.table_schema={owner} AND t.table_name=?
+            AND t.constraint_type='PRIMARY KEY'""",
+            (table,),
         )
     )
     if mysql:
-        foreign = db.execute("""
+        foreign = db.execute(
+            """
             SELECT k.column_name,k.referenced_table_name,k.referenced_column_name,r.delete_rule
             FROM information_schema.key_column_usage k
             JOIN information_schema.referential_constraints r
             ON r.constraint_schema=k.constraint_schema AND r.constraint_name=k.constraint_name
             AND r.table_name=k.table_name
-            WHERE k.table_schema=DATABASE() AND k.table_name='clip_deletions'
-              AND k.referenced_table_schema=DATABASE()""")
+            WHERE k.table_schema=DATABASE() AND k.table_name=?
+              AND k.referenced_table_schema=DATABASE()""",
+            (table,),
+        )
     else:
-        foreign = db.execute("""
+        foreign = db.execute(
+            """
             SELECT k.column_name,p.table_name,p.column_name,r.delete_rule
             FROM information_schema.key_column_usage k
             JOIN information_schema.referential_constraints r
             ON r.constraint_schema=k.constraint_schema AND r.constraint_name=k.constraint_name
             JOIN information_schema.constraint_column_usage p
             ON p.constraint_schema=r.constraint_schema AND p.constraint_name=r.constraint_name
-            WHERE k.table_schema=current_schema() AND k.table_name='clip_deletions'
-              AND p.table_schema=current_schema()""")
+            WHERE k.table_schema=current_schema() AND k.table_name=?
+              AND p.table_schema=current_schema()""",
+            (table,),
+        )
     if (
-        primary != [("clip",)]
-        or list(foreign) != [("clip", "clips", "id", "CASCADE")]
-        or db.execute("SELECT 1 FROM clip_deletions LIMIT 1").fetchone()
+        primary != [(expected[0][0],)]
+        or sorted(foreign) != sorted(references)
+        or db.execute(f"SELECT 1 FROM {quoted(db, table)} LIMIT 1").fetchone()
     ):
-        raise StorageError("片段移除表的主键、外键或初始内容校验失败，未升级结构版本。")
+        raise StorageError("新增表的主键、外键或初始内容校验失败，未升级结构版本。")
 
 
 @contextmanager

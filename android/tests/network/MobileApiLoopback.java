@@ -31,11 +31,16 @@ public class MobileApiLoopback {
   w.putShort((short)1).putShort((short)1).putInt(16000).putInt(32000).putShort((short)2).putShort((short)16);
   w.put(bytes("data")).putInt(3200);return w.array();
  }
+ // Distinct, short marker for the response handed to the MediaPlayer stub.
+ static byte[] mpegMarker(){return bytes("ID3 synthetic speech");}
  static class Backend implements AutoCloseable {
   final HttpServer http;
   final String url,credential;
   final AtomicInteger hits=new AtomicInteger(),redirects=new AtomicInteger(),uploads=new AtomicInteger();
   final CountDownLatch blocked=new CountDownLatch(1),unblock=new CountDownLatch(1);
+  final CountDownLatch reading=new CountDownLatch(1),releaseAudio=new CountDownLatch(1);
+  final AtomicInteger retries=new AtomicInteger();
+  volatile String audioPath;
   volatile Throwable fault;
   Backend(String c)throws Exception{
    credential=c;
@@ -44,7 +49,7 @@ public class MobileApiLoopback {
    Transport.allowed.add(url);
    http.createContext("/",this::serve);http.start();
   }
-  public void close(){unblock.countDown();http.stop(0);}
+  public void close(){unblock.countDown();releaseAudio.countDown();http.stop(0);}
   void serve(HttpExchange e){
    hits.incrementAndGet();
    try(e){
@@ -52,10 +57,12 @@ public class MobileApiLoopback {
     check(route.startsWith(PREFIX),"diary path prefix");
     String p=route.substring(PREFIX.length());
     boolean sound=p.startsWith("audio/");
+    if(sound)audioPath=p;
     Headers h=e.getRequestHeaders();
     check(("Bearer "+credential).equals(h.getFirst("Authorization")),"wrong synthetic bearer");
     check("1".equals(h.getFirst("X-Diary")),"X-Diary");
-    check((sound?"audio/wav":"application/json").equals(h.getFirst("Accept")),"accept");
+    String accept=!sound?"application/json":p.contains("format=mp3")?"audio/mpeg, audio/wav":"audio/wav";
+    check(accept.equals(h.getFirst("Accept")),"accept");
     check((sound?"identity":"gzip").equals(h.getFirst("Accept-Encoding")),"compression");
     String post=new String(e.getRequestBody().readAllBytes(),StandardCharsets.UTF_8);
     if(e.getRequestMethod().equals("POST")){
@@ -70,6 +77,9 @@ public class MobileApiLoopback {
      case "day?day=2026-12-29":
       body="{\"text\":\""+"声音".repeat(600000)+"\",\"start_ms\":1798521000000}";
       gzip=true;chunked=true;break;
+      case "records?offset=20&limit=20&q=%E6%97%A9+%26+%2B":
+       body="{\"paged\":true,\"total\":43,\"offset\":20}";gzip=true;break;
+      case "old-records":status=403;body="{\"detail\":\"该操作需要在服务器上完成。\"}";break;
      case "line/45/text":
       uploads.incrementAndGet();
       JSONObject row=new JSONObject(post);
@@ -82,19 +92,33 @@ public class MobileApiLoopback {
      case "destination":redirects.incrementAndGet();break;
      case "blocked":blocked.countDown();unblock.await(5,TimeUnit.SECONDS);break;
      case "oversize":payload=zip(new byte[32*1024*1024+1]);e.getResponseHeaders().set("Content-Encoding","gzip");break;
-     case "audio/line/1":case "audio/ab4/highlight":payload=audio();break;
+     case "audio/line/1":case "audio/ab4/highlight":case "audio/ab4/clean":payload=audio();break;
+     case "audio/line/1?enhance=1&format=mp3":case "audio/ab4/clean?enhance=1&format=mp3":
+     case "audio/line/1?format=mp3":case "audio/ab4/clean?format=mp3":
+     case "audio/ab4/highlight?format=mp3":payload=mpegMarker();chunked=true;break;
+     case "audio/line/2?enhance=1&format=mp3":
+      reading.countDown();releaseAudio.await(5,TimeUnit.SECONDS);payload=audio();break;
+     case "audio/line/3?enhance=1&format=mp3":
+      if(retries.incrementAndGet()==1){status=503;body="{\"detail\":\"稍后重试\"}";}else payload=audio();
+      break;
+     case "audio/line/4?enhance=1&format=mp3":payload=audio();break;
+     case "audio/line/5?enhance=1&format=mp3":Thread.sleep(13000);payload=audio();break;
      case "audio/line/not-wav":sound=false;break;
      case "audio/line/short":payload=new byte[32];break;
      case "audio/line/oversize":payload=new byte[16*1024*1024+1];break;
      case "day":break;
      default:throw new AssertionError("unexpected route");
     }
-    e.getResponseHeaders().set("Content-Type",sound?"audio/wav":"application/json");
+    e.getResponseHeaders().set("Content-Type",!sound?"application/json":
+            Arrays.equals(payload,mpegMarker())?"audio/mpeg":"audio/wav");
     if(payload==null)payload=bytes(body);
     if(gzip){payload=zip(payload);e.getResponseHeaders().set("Content-Encoding","gzip");}
-    e.sendResponseHeaders(status,chunked?0:payload.length);
-    try{e.getResponseBody().write(payload);}catch(IOException disconnected){
-     if(!p.endsWith("oversize")&&!p.equals("blocked"))throw disconnected;
+    try{
+     e.sendResponseHeaders(status,chunked?0:payload.length);
+     e.getResponseBody().write(payload);
+    }catch(IOException disconnected){
+     if(!p.endsWith("oversize")&&!p.equals("blocked")&&!p.startsWith("audio/line/2?")
+             &&!p.startsWith("audio/line/5?"))throw disconnected;
     }
    }catch(Throwable issue){fault=issue;}
   }
@@ -142,6 +166,26 @@ public class MobileApiLoopback {
      Reply large=get(m,"day?day=2026-12-29");
      check(large.successes==1&&large.data.getString("text").length()==1200000&&large.data.getLong("start_ms")==1798521000000L,"large JSON");
      ok("3.6 MB gzip chunked CJK JSON and 64-bit timestamp");
+      Thread caller=Thread.currentThread();
+      int before=old.hits.get();
+      AtomicInteger parsed=new AtomicInteger();
+      m.page("records?offset=20&limit=20&q=%E6%97%A9+%26+%2B","day",raw->{
+        check(Thread.currentThread()!=caller,"projection must run off UI");
+        return raw.getInt("total")-raw.getInt("offset");
+      },count->{check(Thread.currentThread()==caller,"UI delivery");parsed.set(count);},
+        message->{throw new AssertionError(message);});
+      dispatch();check(parsed.get()==23&&old.hits.get()==before+1,"single paged request");
+      for(String unavailable:new String[]{"obsolete","old-records"}){
+        Reply fallback=new Reply();
+        m.page(unavailable,"day",raw->raw,fallback::accept,fallback::fail);dispatch();
+        check(fallback.successes==1&&fallback.data.getBoolean("ok"),"legacy fallback");
+      }
+      before=old.hits.get();
+      Reply unpaired=new Reply();
+      m.page("unauthorized","day",raw->raw,unpaired::accept,unpaired::fail);dispatch();
+      unpaired.isError("配对");check(old.hits.get()==before+1,"must not fallback after 401");
+      get(m,"records%2Fadmin?q=1").isError("无效");
+      ok("UTF-8 query, background projection, legacy fallback only on missing API, path validation");
      Reply posted=new Reply();
      m.post("line/45/text",MobileApi.obj("text","早上好，家人！","version",5),posted::accept,posted::fail);
      dispatch();check(posted.successes==1&&old.uploads.get()==1,"POST once");ok("Bearer, X-Diary, exact URL and UTF-8 POST body");
@@ -151,9 +195,77 @@ public class MobileApiLoopback {
      get(m,"redirect").isError("地址已变更");check(old.redirects.get()==0,"redirect not followed");ok("redirect rejected");
      get(m,"oversize").isError("超过单次");ok("32 MiB decompressed limit");
      Reply good=play(m,"audio/line/1");
-     check(good.successes==1&&cache(a)==0&&Arrays.equals(MediaPlayer.bytes,audio()),"valid WAV and cache disposal");
-     check(m.positionMs()==32&&m.pause()&&m.resume(),"player state");MediaPlayer.last.finish();
-     check(MediaPlayer.last.released&&m.positionMs()==-1&&good.ended==1,"completion");ok("WAV handoff, cache cleanup, pause/resume and completion");
+     check("audio/line/1?enhance=1&format=mp3".equals(old.audioPath),"enhance sentences by default");
+     check(good.successes==1&&cache(a)==0&&Arrays.equals(MediaPlayer.bytes,mpegMarker()),"MPEG transfer and cleanup");
+     check(!m.speed(0)&&m.speed(1.5f)&&MediaPlayer.last.getPlaybackParams().speed==1.5f,"playback speed");
+     check(m.positionMs()==32&&m.pause()&&m.seek(1234)&&m.positionMs()==1234&&m.resume(),"player state and seeking");MediaPlayer.last.finish();
+     check(!m.seek(2),"released player must not seek");
+     check(MediaPlayer.last.released&&m.positionMs()==-1&&good.ended==1,"completion");ok("MPEG handoff, cache cleanup, pause/resume and completion");
+      Reply clip=play(m,"audio/ab4/clean");
+      check("audio/ab4/clean?enhance=1&format=mp3".equals(old.audioPath),"enhance clean clip by default");
+      check(clip.successes==1&&m.pause()&&m.resume()&&cache(a)==0,"clean clip playback");
+      m.stop();check(MediaPlayer.last.released&&m.positionMs()==-1,"stop on collapse");
+      ok("restored clip audio opens on demand and stops without retaining a file");
+     Transport.enhance=false;
+     for(String path:new String[]{"audio/line/1","audio/ab4/clean"}){
+      check(play(m,path).successes==1&&(path+"?format=mp3").equals(old.audioPath),"disabled still requests MP3");
+      MediaPlayer.last.finish();
+     }
+     Transport.enhance=true;
+     check(play(m,"audio/ab4/highlight").successes==1&&"audio/ab4/highlight?format=mp3".equals(old.audioPath),
+           "no enhancement on highlights");
+     MediaPlayer.last.finish();
+     check("audio/ab4/original".equals(MobileApi.playbackPath("audio/ab4/original",true)),"original unchanged");
+     before=old.hits.get();
+     play(m,"audio/line/1?enhance=1&other=1").isError("无效");
+     play(m,"audio/ab4/highlight?enhance=1").isError("无效");
+     check(old.hits.get()==before,"extra query never sent");
+     ok("ordinary playback uses MP3, no boost on highlights, original unchanged, query restrictions");
+     for(String path:new String[]{"audio/line/1","audio/ab4/highlight"}){
+      Reply raw=new Reply();m.play(path,true,raw::started,raw::end,raw::fail);dispatch();
+      check(path.equals(old.audioPath)&&raw.successes==1&&Arrays.equals(MediaPlayer.bytes,audio()),
+            "exact previews use unmodified WAV");
+      MediaPlayer.last.finish();
+     }
+     check(play(m,"audio/line/4").successes==1&&Arrays.equals(MediaPlayer.bytes,audio()),
+           "existing server returns WAV when MP3 requested");
+     MediaPlayer.last.finish();
+     check(cache(a)==0&&Handler.delayed.isEmpty(),"no temporary files or timeout on completion");
+     ok("WAV fallback and exact source previews with no boost or compression");
+     MediaPlayer.holdPreparation=true;
+     Reply stalled=play(m,"audio/line/1");
+     MediaPlayer.holdPreparation=false;
+     MediaPlayer preparing=MediaPlayer.last;
+     check(stalled.successes==0&&Handler.delayed.size()==1,"preparing");
+     Handler.delayed.remove().run();stalled.isError("超时");preparing.preparedNow();
+     check(preparing.released&&!preparing.playing&&cache(a)==0,"stale prepared callback");
+     ok("preparation timeout releases media and ignores late completion");
+     Reply timedOut=new Reply();
+     m.play("audio/line/5",timedOut::started,timedOut::end,timedOut::fail);
+     Runnable timeout=Handler.pending.poll(17,TimeUnit.SECONDS);
+     check(timeout!=null,"network timeout");timeout.run();
+     timedOut.isError("超时");
+     check(play(m,"audio/line/1").successes==1&&cache(a)==0,"fresh request after timeout");
+     MediaPlayer.last.finish();
+     ok("idle network read times out and a fresh request can play");
+     play(m,"audio/line/3").isError("重试");
+     check(play(m,"audio/line/3").successes==1&&old.retries.get()==2,"retry must use a fresh GET");
+     MediaPlayer.last.finish();
+     ok("retry after transient failure does not reuse audio");
+     Reply slow=new Reply(),newer=new Reply();
+     m.play("audio/line/2",slow::started,slow::end,slow::fail);
+     check(old.reading.await(4,TimeUnit.SECONDS),"delay old line");
+     m.play("audio/line/1",newer::started,newer::end,newer::fail);
+     old.releaseAudio.countDown();
+     for(int i=0;i<3&&newer.successes+newer.failures==0;i++)dispatch();
+     check(newer.successes==1&&slow.successes+slow.failures+slow.ended==0,"only newest line starts");
+     MediaPlayer replaced=MediaPlayer.last;
+     Reply switched=play(m,"audio/ab4/clean");
+     replaced.error();replaced.finish();
+     check(switched.successes==1&&MediaPlayer.last.playing&&newer.ended+newer.failures==0&&cache(a)==0,
+           "stale player must not affect clean track");
+     MediaPlayer.last.finish();
+     ok("rapid switching ignores delayed requests and replaced player events");
      play(m,"audio/line/not-wav").isError("可播放");play(m,"audio/line/short").isError("不完整");play(m,"audio/line/oversize").isError("超过单次");
      MediaPlayer.fail=true;play(m,"audio/ab4/highlight").isError("打开录音");MediaPlayer.fail=false;
      check(cache(a)==0,"failure cleanup");ok("content type, small/truncated and oversized audio, player failure cleanup");

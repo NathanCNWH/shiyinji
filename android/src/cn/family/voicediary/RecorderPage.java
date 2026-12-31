@@ -57,7 +57,7 @@ final class RecorderPage {
         LinearLayout header = row(a);
         header.setPadding(px(20), px(7), px(18), px(7));
         header.setMinimumHeight(px(65));
-        header.addView(text(a, "录音", 29, INK, true), new LinearLayout.LayoutParams(0, -2, 1));
+        header.addView(text(a, "录音", 24, INK, true), new LinearLayout.LayoutParams(0, -2, 1));
         host = text(a, "", 14, GREEN, false);
         host.setMinHeight(px(48));
         host.setGravity(Gravity.CENTER);
@@ -83,7 +83,7 @@ final class RecorderPage {
         live.addView(state);
         add(content, live, 4);
 
-        clock = center(a, "00:00:00", 60, 0xff102f23, false);
+        clock = center(a, "00:00:00", 60, INK, false);
         clock.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         clock.setLetterSpacing(-0.03f);
         clock.setFontFeatureSettings("tnum");
@@ -93,7 +93,7 @@ final class RecorderPage {
         LinearLayout label = row(a);
         label.setGravity(Gravity.CENTER);
         label.addView(new Symbol(a, Symbol.MIC).size(18), px(18), px(18));
-        label.addView(text(a, "  常规麦克风", 15, 0xff365b4d, false));
+        label.addView(text(a, "  常规麦克风", 15, GREY, false));
         add(content, label, 8);
 
         wave = new Wave(a);
@@ -123,7 +123,7 @@ final class RecorderPage {
         status.addView(new Symbol(a, Symbol.CLOUD).size(27), px(27), px(27));
         LinearLayout info = column(a);
         info.setPadding(px(12),0,px(6),0);
-        syncTitle = add(info,text(a,"",15,0xff175742,true),0);
+        syncTitle = add(info,text(a,"",15,INK,true),0);
         syncLabel = add(info,text(a,"",13,GREY,false),2);
         status.addView(info,new LinearLayout.LayoutParams(0,-2,1));
         status.addView(new Symbol(a, Symbol.RIGHT), px(21), px(21));
@@ -286,11 +286,11 @@ final class RecorderPage {
         boolean missing = target.isEmpty();
         if (active != wasActive) {
             wasActive = active;
-            capture.setBackground(round(a,active ? 0xfffaebe5 : 0xffd9ede2, 60));
+            capture.setBackground(round(a,active ? 0xfffaebe5 : MINT, 60));
             face.setBackground(round(a,active ? CORAL : GREEN, 60));
             square.setVisibility(active ? View.VISIBLE : View.GONE);
             glyph.setVisibility(active ? View.GONE : View.VISIBLE);
-            dot.tint(active ? CORAL : 0xff82938a);
+            dot.tint(active ? CORAL : 0xff8793aa);
             wave.reset();
         }
         host.setText(missing ? "连接服务器" : target.replace("http://",""));
@@ -339,7 +339,7 @@ final class RecorderPage {
             float half = getHeight()/2f;
             float minimum = dp(getContext(),2);
             for (int i=0; i<levels.length; i++) {
-                paint.setColor(i<13 || i>58 ? 0xff7fb59c : i<25 || i>48 ? 0xff3d9675 : 0xff15624d);
+                paint.setColor(i<13 || i>58 ? 0xffa9b8f7 : i<25 || i>48 ? 0xff637cdf : GREEN);
                 float w = Math.min(step*.70f, dp(getContext(),4));
                 float h = minimum + (half*.9f-minimum)*Math.min(100,levels[i])/100f;
                 float x = (i+.5f)*step;

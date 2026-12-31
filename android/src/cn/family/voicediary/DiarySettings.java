@@ -17,6 +17,7 @@ import java.util.Locale;
 import java.util.TreeSet;
 import org.json.JSONArray;
 import org.json.JSONObject;
+import cn.family.voicediary.DiaryRecords.Backfill;
 import static cn.family.voicediary.MobileApi.obj;
 
 /** Native controls. The handset never receives a database password or speech API key. */
@@ -29,19 +30,35 @@ final class DiarySettings extends DiaryWidgets {
     private boolean connected;
     private int count=-1;
     private String style="mix";
+    private boolean background;
+    private int matchTicket;
+    private Sheet familySheet;
+    private TextView progressTitle,progressReport,rematchAll;
+    private ProgressBar progressBar;
+    private JSONObject backfill;
+    private final Runnable pollMatch=this::readProgress;
 
     DiarySettings(MainActivity owner){super(owner);api=a.api;}
     String style(){return style;}
     void reset(){hide();prefs=storage=null;name=problem=null;count=-1;style="mix";connected=false;}
-    void hide(){generation++;body=null;dismissAll();}
+    void hide(){generation++;body=null;stopPreview();stopMonitor();dismissAll();}
+    void onStop(){
+        background=true;stopPreview();
+        if(progressReport!=null){matchTicket++;progressReport.removeCallbacks(pollMatch);}
+    }
+    void onResume(){
+        if(!background)return;
+        background=false;
+        if(familySheet!=null&&familySheet.isShowing()&&Backfill.active(backfill))readProgress();
+    }
     boolean back(){
         if(sheets.isEmpty())return false;
         sheets.get(sheets.size()-1).cancel();return true;
     }
     View show(){
-        LinearLayout bg=col();bg.setBackgroundColor(0xfff7f9f5);
+        LinearLayout bg=col();bg.setBackgroundColor(SURFACE);
         LinearLayout head=add(bg,row());pad(head,edge,6,edge,6);
-        put(head,label("设置",28,INK,true),FLEX,52);
+        put(head,label("设置",24,INK,true),FLEX,52);
         put(head,tool(Icon.REFRESH,"刷新设置",GREEN,this::refresh),48,48);
         ScrollView pane=put(bg,new ScrollView(a),FILL,FLEX);
         pane.setFillViewport(true);body=col();pad(body,edge,2,edge,36);
@@ -78,21 +95,31 @@ final class DiarySettings extends DiaryWidgets {
         boolean paired=!Transport.token(a).isEmpty();
         LinearLayout server=add(body,col());
         server.setBackground(rounded(GREEN,17));pad(server,17,14,17,4);
-        add(server,label(!paired?"等待配对":connected?"服务器已连接":problem==null?"正在连接":"暂时无法读取日记",13,0xffd8f5e5,true));
+        add(server,label(!paired?"等待配对":connected?"服务器已连接":problem==null?"正在连接":"暂时无法读取日记",13,WHITE,true));
         gap(server,5);add(server,label(paired?"日记服务器":"连接你的服务器",21,WHITE,true));
-        add(server,label(paired?Transport.host(a):"使用服务器网页生成的一次性配对码",14,0xffd5eddf,false));
+        add(server,label(paired?Transport.host(a):"使用服务器网页生成的一次性配对码",14,WHITE,false));
         gap(server,11);View bar=put(server,new View(a),FILL,1);bar.setBackgroundColor(0x35ffffff);
         LinearLayout connect=add(server,row());
         put(connect,label(paired?"切换服务器":"连接服务器",15,WHITE,true),FLEX,48);put(connect,mark(Icon.RIGHT,19,WHITE),24,48);
         click(connect,0,12,a::pairServer);
         if(problem!=null){note(body,problem).setTextColor(RED);add(body,link("重新连接",this::refresh));}
         if(connected){
-            LinearLayout diary=card("日记处理");
+            LinearLayout diary=card("家庭");
             toolRow(diary,Icon.PEOPLE,"家庭成员",count>=0?count+" 人":"管理",INK,()->family(null,null));line(diary);
             toolRow(diary,Icon.CALENDAR,"整理高光",cadence(),INK,this::schedule);line(diary);
-            toolRow(diary,Icon.SPARK,"高光样式",style.equals("gold")?"麦芽黄":style.equals("green")?"松叶绿":"轮换模板",INK,this::themes);
+            toolRow(diary,Icon.SPARK,"高光样式",style.equals("gold")?"麦芽黄":style.equals("green")?"靛蓝":"轮换模板",INK,this::themes);
         }
-        LinearLayout phone=card("这台手机");
+        LinearLayout reading=card("阅读与回听");
+        android.content.SharedPreferences options=Transport.pref(a);
+        toolRow(reading,Icon.PEN,"记录显示",options.getInt("diary-font",16)+" 号",INK,()->displaySettings(this::paint));
+        line(reading);
+        preference(reading,"夜间模式","diary-night",true);
+        add(reading,enhanceToggle(this::stopPreview));
+        note(reading,"仅增强单句和降噪录音的回听音量，保留原始录音。");
+        line(reading);
+        preference(reading,"连续播放下一句","diary-play-next",false);
+        toolRow(reading,Icon.PLAY,"播放速度",options.getString("diary-speed","1")+"×",INK,this::speed);
+        LinearLayout phone=card("设备与数据");
         if(connected){toolRow(phone,Icon.PEN,"设备名称",name,INK,this::rename);line(phone);}
         toolRow(phone,Icon.WAVE,"收音与上传","常规麦克风",INK,()->a.tab(2));line(phone);
         toolRow(phone,Icon.UP,"待传队列",Transport.files(a).length+" 段",INK,a::showQueue);line(phone);
@@ -105,7 +132,7 @@ final class DiarySettings extends DiaryWidgets {
             if(storage!=null&&storage.optJSONObject("pending")!=null){
                 line(backend);toolRow(backend,Icon.REFRESH,"待管理员切换","查看方案",GOLD,this::pending);
             }
-            note(body,"新录音在服务器离线转写，只归档降噪版。整理高光会把文字发给配置的文字模型。手动确认复转才会把选中的音频发给百炼。");
+            note(body,"录音和转写结果保存在日记服务器。初转默认离线处理，启用转发后会发送降噪语音片段到配置的服务。整理高光会把文字发给配置的文字模型。手动确认复转才会把选中的音频发给百炼。");
         }
         LinearLayout updates=card("应用更新");
         toolRow(updates,Icon.REFRESH,"检查更新","当前 "+a.updater.label(),INK,()->a.updater.check(true));
@@ -135,10 +162,61 @@ final class DiarySettings extends DiaryWidgets {
     private TextView chip(String title,boolean selected,Runnable run){
         TextView v=action(title,selected?WHITE:GREEN,selected?GREEN:SOFT,run);v.setSelected(selected);pad(v,5,8,5,8);return v;
     }
+    private void preference(LinearLayout group,String label,String key,boolean recreate){
+        Switch toggle=add(group,new Switch(a));toggle.setText(label);toggle.setTextColor(INK);
+        toggle.setMinHeight(dp(50));toggle.setChecked(Transport.pref(a).getBoolean(key,false));
+        toggle.setOnCheckedChangeListener((v,on)->{
+            Transport.pref(a).edit().putBoolean(key,on).apply();
+            if(recreate)a.recreate();
+        });
+        line(group);
+    }
+    private void speed(){
+        Sheet s=new Sheet("播放速度");
+        note(s.box,"只影响日记回听，登记样本和复转前的试听保持原速。");
+        for(String rate:new String[]{"0.75","1","1.25","1.5","2"}){
+            boolean active=rate.equals(Transport.pref(a).getString("diary-speed","1"));
+            toolRow(s.box,Icon.PLAY,rate+"×",active?"当前":"",active?GREEN:INK,()->{
+                Transport.pref(a).edit().putString("diary-speed",rate).apply();s.dismiss();paint();
+            });
+        }
+        s.open();
+    }
+    void displaySettings(Runnable applied){
+        Sheet sheet=new Sheet("记录显示");
+        android.content.SharedPreferences p=Transport.pref(a);
+        String[] titles={"阅读密度","正文字号","时间顺序","再次查看同一天"};
+        String[][] values={{"紧凑","标准","宽松"},{"15","16","18","20"},{"从早到晚","从晚到早"},{"接着上次读","当天第一句","最新一句"}};
+        int[] selected={p.getInt("diary-density",1),0,p.getBoolean("diary-desc",false)?1:0,p.getInt("diary-entry",0)};
+        for(int i=0;i<values[1].length;i++)
+            if(Integer.parseInt(values[1][i])==p.getInt("diary-font",16))selected[1]=i;
+        LinearLayout choices=add(sheet.box,col());
+        Runnable draw=new Runnable(){
+            public void run(){
+                choices.removeAllViews();
+                for(int i=0;i<titles.length;i++){
+                    note(choices,titles[i]);
+                    LinearLayout bar=add(choices,row());
+                    for(int j=0;j<values[i].length;j++){
+                        int row=i,index=j;
+                        if(j>0)gap(bar,5);
+                        put(bar,chip(values[i][j],selected[i]==j,()->{selected[row]=index;run();}),FLEX,AUTO);
+                    }
+                }
+            }
+        };
+        draw.run();
+        button(sheet.box,"保存",()->{
+            p.edit().putInt("diary-density",selected[0]).putInt("diary-font",Integer.parseInt(values[1][selected[1]]))
+                    .putBoolean("diary-desc",selected[2]==1).putInt("diary-entry",selected[3]).apply();
+            sheet.dismiss();applied.run();
+        });
+        sheet.open();
+    }
     private void themes(){
         Sheet d=new Sheet("高光样式");
         note(d.box,"高光按录音波形绘制，使用固定配色，无需生成图片。");
-        String[] values={"mix","green","gold"},labels={"轮换模板","松叶绿","麦芽黄"};
+        String[] values={"mix","green","gold"},labels={"轮换模板","靛蓝","麦芽黄"};
         for(int i=0;i<3;i++){
             int pos=i;
             toolRow(d.box,i==0?Icon.REFRESH:Icon.WAVE,labels[i],style.equals(values[i])?"使用中":"",i==2?GOLD:GREEN,
@@ -278,6 +356,59 @@ final class DiarySettings extends DiaryWidgets {
         d.open();
     }
 
+    private void stopMonitor(){
+        matchTicket++;
+        if(progressReport!=null)progressReport.removeCallbacks(pollMatch);
+        familySheet=null;backfill=null;progressTitle=progressReport=rematchAll=null;progressBar=null;
+    }
+    private void watchHistory(Sheet sheet,LinearLayout panel,JSONObject job){
+        if(job==null)return;
+        familySheet=sheet;
+        LinearLayout box=add(panel,col());
+        box.setBackground(rounded(SURFACE,12));pad(box,14,12,14,12);
+        progressTitle=add(box,label("",15,GREEN,true));
+        progressBar=put(box,new ProgressBar(a,null,android.R.attr.progressBarStyleHorizontal),FILL,18);
+        progressReport=add(box,label("",14,MUTED,false));pad(progressReport,0,5,0,0);
+        rematchAll=add(box,link("重新识别全部日期",()->confirmRematch(null,this::readProgress)));
+        updateProgress(job);
+    }
+    private void updateProgress(JSONObject job){
+        backfill=job;
+        progressTitle.setText(Backfill.title(job));
+        progressTitle.setTextColor("error".equals(job.optString("state"))?RED:GREEN);
+        progressReport.setText(Backfill.summary(job));
+        int total=job.optInt("total");
+        boolean active=Backfill.active(job);
+        enabled(rematchAll,!active||"day".equals(job.optString("scope")));
+        progressBar.setVisibility(active&&total>0?View.VISIBLE:View.GONE);
+        progressBar.setMax(Math.max(1,total));
+        progressBar.setProgress(job.optInt("scanned"));
+        progressReport.removeCallbacks(pollMatch);
+        if(active&&!background)progressReport.postDelayed(pollMatch,3000);
+    }
+    private void readProgress(){
+        if(background||familySheet==null||!familySheet.isShowing())return;
+        int ticket=++matchTicket;
+        api.get("day/status",payload->{
+            if(ticket!=matchTicket||!familySheet.isShowing())return;
+            JSONObject next=payload.getJSONObject("backfill");
+            updateProgress(next);
+        },error->{
+            if(ticket!=matchTicket||!familySheet.isShowing())return;
+            progressTitle.setText("讲话人识别 · 暂时无法刷新");
+            progressReport.postDelayed(pollMatch,10000);
+        });
+    }
+    private void memberRow(LinearLayout panel,JSONObject member,boolean enroll,Runnable action){
+        LinearLayout bar=add(panel,row());pad(bar,3,11,3,11);
+        put(bar,mark(Icon.PEOPLE,20,GREEN),28,40);gap(bar,8);
+        LinearLayout meta=put(bar,col(),FLEX,AUTO);
+        add(meta,shortText(DiaryRecords.memberTitle(member),16,INK,true));gap(meta,3);
+        add(meta,label(Backfill.samples(member),13,MUTED,false));
+        if(enroll)put(bar,label("加入样本",14,GREEN,true),AUTO,AUTO);
+        put(bar,mark(Icon.RIGHT,17,MUTED),20,42);
+        click(bar,0,12,action);line(panel);
+    }
     void enroll(JSONObject line,Runnable changed){
         api.stop();
         family(line,changed);
@@ -286,64 +417,99 @@ final class DiarySettings extends DiaryWidgets {
         Sheet dialog=new Sheet(target==null?"家庭成员":"登记声音样本");
         LinearLayout panel=add(dialog.box,col());
         note(panel,"正在读取成员…");
-        dialog.closing=()->{api.stop();if(target==null&&changed!=null)changed.run();};
+        dialog.closing=()->{
+            if(familySheet==dialog)stopMonitor();
+            stopPreview();
+            if(target==null&&changed!=null)changed.run();
+        };
         dialog.open();
         loadFamily(dialog,panel,target,changed);
     }
     private void loadFamily(Sheet dialog,LinearLayout panel,JSONObject target,Runnable changed){
+        stopMonitor();
+        int ticket=matchTicket;
         api.get("members",payload->{
-            if(!dialog.isShowing())return;
+            if(ticket!=matchTicket||!dialog.isShowing())return;
             JSONArray members=payload.getJSONArray("members");
             count=members.length();paint();
             panel.removeAllViews();
             if(target==null){
-                note(panel,"在对话记录里点击讲话人或文字，可以回听并登记旧录音。每人至少需要两句有效样本，建议从不同录音选 3 到 5 句。");
+                note(panel,"在记录里点讲话人即可登记样本。每人至少需要 2 条独立、有效的单人录音。");
+                if(payload.has("backfill")){
+                    note(panel,"调整样本后会重新检查自动归属和未确认的分句，保留手动更正。");
+                    watchHistory(dialog,panel,payload.optJSONObject("backfill"));
+                }
                 for(int i=0;i<members.length();i++){
                     JSONObject m=members.getJSONObject(i);
-                    String state=!m.optBoolean("enabled")?"暂停":m.optBoolean("ready")?"可匹配":"待补充";
-                    toolRow(panel,Icon.PEOPLE,m.optString("name"),m.optInt("sample_count")+" 句 · "+state,GREEN,
-                            ()->profile(m,()->loadFamily(dialog,panel,null,null)));
-                    line(panel);
+                    memberRow(panel,m,false,()->profile(m,()->loadFamily(dialog,panel,null,changed)));
                 }
             }else{
                 quote(panel,target.optString("text"));
-                TextView play=add(panel,link("回听本句 · "+seconds(target.optLong("end_ms")-target.optLong("start_ms")),()->{}));
+                TextView play=add(panel,link("回听本句 · "+DiaryRecords.playbackTime(target.optLong("end_ms")-target.optLong("start_ms")),()->{}));
                 preview(play,target.optLong("id"));
                 note(panel,"请选一句约 3 到 10 秒的清晰单人讲话，避免短句、电视声和多人抢话。");
                 for(int i=0;i<members.length();i++){
                     JSONObject m=members.getJSONObject(i);
-                    toolRow(panel,Icon.PEOPLE,m.optString("name"),"加入样本",GREEN,()->consent(m,target,()->{
+                    memberRow(panel,m,true,()->consent(m,target,()->{
                         dialog.dismiss();if(changed!=null)changed.run();
-                    }));line(panel);
+                    }));
                 }
             }
             if(members.length()==0)note(panel,"还没有家庭成员，先添加一个称呼。");
             button(panel,"添加成员",()->memberName(null,()->loadFamily(dialog,panel,target,changed)));
             note(panel,payload.optBoolean("available")?"声音特征仅在本机服务使用。识别结果不确定时可手动更正。":"服务器尚未就绪，请检查本地讲话人模型。");
-        },why->{if(dialog.isShowing()){panel.removeAllViews();note(panel,why);button(panel,"重新加载",()->loadFamily(dialog,panel,target,changed));}});
+        },why->{if(ticket==matchTicket&&dialog.isShowing()){panel.removeAllViews();note(panel,why);button(panel,"重新加载",()->loadFamily(dialog,panel,target,changed));}});
     }
     private TextView listening;
+    void stopPreview(){
+        if(listening==null)return;
+        api.stop();
+        listening.setText(listening.getTag().toString());
+        listening=null;
+    }
     private void preview(TextView v,long lid){
         String caption=v.getText().toString();
         v.setTag(caption);
         v.setOnClickListener(view->{
-            if(listening==v){api.stop();listening=null;v.setText(caption);return;}
-            if(listening!=null)listening.setText(listening.getTag().toString());
-            listening=v;v.setText("正在读取…");
-            api.play("audio/line/"+lid,()->v.setText("停止回听"),()->{
-                listening=null;v.setText(caption);
-            },why->{listening=null;v.setText(caption);a.notice(why);});
+            boolean same=listening==v;
+            stopPreview();
+            if(same)return;
+            listening=v;v.setText("加载中 · 取消");
+            api.play("audio/line/"+lid,true,()->{if(listening==v)v.setText("停止回听");},()->{
+                if(listening==v){listening=null;v.setText(caption);}
+            },why->{
+                if(listening==v){listening=null;v.setText("重试回听");a.notice(why);}
+            });
         });
     }
     private void memberName(JSONObject member,Runnable done){
-        Sheet d=new Sheet(member==null?"添加家庭成员":"修改称呼");
+        Sheet d=new Sheet(member==null?"添加家庭成员":"修改称呼和角色");
         EditText f=input(d.box,"称呼",member==null?"":member.optString("name"),"例如 爸爸、奶奶",16);
-        note(d.box,"仅添加称呼不会自动登记声音。");
+        note(d.box,"家庭角色用于整理高光，可不设置。保存资料不会登记声音样本。");
+        String[] roles={"","爸爸","妈妈","孩子","爷爷","奶奶","外公","外婆","其他家人"};
+        String[] selected={member==null?"":member.optString("role")};
+        LinearLayout choices=add(d.box,col());
+        Runnable draw=new Runnable(){
+            public void run(){
+                choices.removeAllViews();
+                for(int i=0;i<roles.length;i+=3){
+                    LinearLayout bar=add(choices,row());
+                    for(int j=i;j<i+3;j++){
+                        String role=roles[j];
+                        if(j>i)gap(bar,6);
+                        put(bar,chip(role.isEmpty()?"未设置":role,role.equals(selected[0]),
+                                ()->{selected[0]=role;run();}),FLEX,48);
+                    }
+                    gap(choices,6);
+                }
+            }
+        };
+        draw.run();
         TextView submit=button(d.box,"保存",()->{});
         submit.setOnClickListener(v->{
             if(value(f).isEmpty()){a.notice("请填写成员称呼");return;}
             enabled(v,false);
-            api.post(member==null?"members":"members/"+member.optInt("id"),obj("name",value(f)),r->{d.dismiss();done.run();},
+            api.post(member==null?"members":"members/"+member.optInt("id"),obj("name",value(f),"role",selected[0]),r->{d.dismiss();done.run();},
                e->{enabled(v,true);a.notice(e);});
         });
         d.open();
@@ -352,30 +518,35 @@ final class DiarySettings extends DiaryWidgets {
         Sheet d=new Sheet("加入「"+m.optString("name")+"」的样本？");
         quote(d.box,line.optString("text"));
         long lid=line.optLong("id");
-        preview(add(d.box,link("回听本句",()->{})),lid);
-        d.closing=api::stop;
-        note(d.box,"确认后将用这句声音的特征匹配以后的新录音。错误样本会影响识别，请先试听。");
+        stopPreview();
+        preview(add(d.box,link("回听本句 · "+DiaryRecords.playbackTime(line.optLong("end_ms")-line.optLong("start_ms")),()->{})),lid);
+        d.closing=this::stopPreview;
+        note(d.box,m.has("valid_samples")?"启用匹配并有至少 2 条有效独立样本后，系统将识别新录音并重新核对历史自动归属。请先试听原始音频。":
+                "确认后将用这句声音的特征匹配以后的新录音。错误样本会影响识别，请先试听。");
         CheckBox check=add(d.box,new CheckBox(a));check.setText("已征得本人或监护人同意，且确认这句只有该成员在说话。");
         check.setTextColor(INK);check.setMinHeight(dp(52));check.setTextSize(15);
         TextView submit=button(d.box,"确认登记",()->{});enabled(submit,false);
         check.setOnCheckedChangeListener((b,ok)->enabled(submit,ok));
         submit.setOnClickListener(v->{
             if(!check.isChecked())return;
-            api.stop();enabled(check,false);enabled(v,false);
+            stopPreview();enabled(check,false);enabled(v,false);
             api.post("members/"+m.optInt("id")+"/samples",obj("line_id",lid,"confirm",true),
               r->{d.dismiss();a.notice("样本已登记");done.run();},why->{enabled(check,true);enabled(v,true);a.notice(why);});
         });
         d.open();
     }
     private void profile(JSONObject member,Runnable updated){
-        Sheet d=new Sheet(member.optString("name"));
+        Sheet d=new Sheet(DiaryRecords.memberTitle(member));
         String path="members/"+member.optInt("id");
         boolean on=member.optBoolean("enabled");
         Runnable finish=()->{d.dismiss();updated.run();};
-        note(d.box,(!on?"已暂停匹配":member.optBoolean("ready")?"已启用新录音自动匹配":"样本不足，至少需要两句")+" · "+member.optInt("sample_count")+" 条样本");
-        toolRow(d.box,Icon.PEN,"修改称呼","",GREEN,()->memberName(member,finish));
+        note(d.box,Backfill.samples(member));
+        if(member.has("valid_samples"))
+            note(d.box,"至少需要 2 条独立有效样本。调整样本或重新启用时，系统会重新检查自动归属和未确认的分句。");
+        toolRow(d.box,Icon.PEN,"修改称呼和角色","",GREEN,()->memberName(member,finish));
         toolRow(d.box,Icon.WAVE,"自动匹配",on?"已开启":"已暂停",GREEN,()->
-                confirm(on?"暂停匹配？":"启用匹配？",on?"该成员已有自动匹配将撤销，样本和人工标注保留。":"样本足够后，新录音会自动尝试匹配该成员。",path,obj("enabled",!on),finish));
+                confirm(on?"暂停匹配？":"启用匹配？",on?"该成员已有自动匹配将撤销，样本和人工标注保留。":
+                        member.has("valid_samples")?"有两条有效独立样本后，将自动匹配新录音并补查历史分句。":"样本足够后，新录音会自动尝试匹配该成员。",path,obj("enabled",!on),finish));
         button(d.box,"去记录选择样本",()->{dismissAll();a.tab(1);a.notice("展开记录，点讲话人或文字登记样本。");});
         JSONArray samples=member.optJSONArray("samples");
         if(samples!=null)for(int i=0;i<samples.length();i++){
@@ -384,12 +555,12 @@ final class DiarySettings extends DiaryWidgets {
             gap(d.box,12);line(d.box);
             note(d.box,monthDay(Instant.ofEpochMilli(start).atZone(BEIJING).toLocalDate())+"  "+clock(start));
             LinearLayout r=add(d.box,row());
-            preview(put(r,link("回听 · "+seconds(s.optLong("end_ms")-start),()->{}),FLEX,AUTO),lid);
+            preview(put(r,link("回听 · "+DiaryRecords.playbackTime(s.optLong("end_ms")-start),()->{}),FLEX,AUTO),lid);
             put(r,action("移除",RED,0,()->confirm("移除样本？","移除后会撤销该成员的已有自动匹配。原录音和人工标注保留。",path+"/samples/"+lid+"/remove",obj("confirm",true),finish)),AUTO,AUTO);
         }
         gap(d.box,10);
         add(d.box,action("删除成员档案",RED,CREAM,()->confirm("删除这个成员？","将移除登记样本关联和自动匹配，原录音与人工标注保留。",path+"/delete",obj("confirm",true),finish)));
-        d.closing=api::stop;d.open();
+        d.closing=this::stopPreview;d.open();
     }
     private void confirm(String title,String reason,String path,JSONObject data,Runnable done){
         ServerBook source=ServerBook.current(a);

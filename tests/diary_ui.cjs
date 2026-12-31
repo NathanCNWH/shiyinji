@@ -10,7 +10,7 @@ const read = (name) => fs.readFileSync(join(__dirname, "../app/static", name), "
 const html = read("index.html");
 const scripts = Array.from(html.matchAll(/<script src="\/static\/([^"]+)"/g), (m) => read(m[1]));
 const at = Date.UTC(2026, 11, 29, 4);
-function page() {
+function page(storage) {
   const controls = {};
   for (const [, id] of html.matchAll(/\bid="([^"]+)"/g)) {
     assert.ok(!(id in controls));
@@ -44,6 +44,7 @@ function page() {
       },
       addEventListener() {},
       focus() {},
+      scrollIntoView() {},
     };
   }
   const calls = [];
@@ -96,7 +97,8 @@ function page() {
     confirm: () => false,
     document: {
       body: { append() {} },
-      addEventListener() {},
+      clicks: [],
+      addEventListener(name, fn) { if (name === "click") this.clicks.push(fn); },
       querySelectorAll() {
         return [];
       },
@@ -105,6 +107,8 @@ function page() {
       },
     },
     day,
+    localStorage: storage,
+    URLSearchParams,
     FormData,
     clearTimeout() {},
     setTimeout() {},
@@ -120,10 +124,36 @@ function page() {
   const js = (code) => vm.runInContext(code, ctx);
   scripts.forEach(js);
   js("data=day;render()");
-  return { u: controls, calls, clip, line, day, high, js, familyData };
+  return { u: controls, calls, clip, line, day, high, js, familyData, ctx };
 }
 
-test("new recordings are clean-only and offline, old originals remain accessible", async () => {
+test("new recording notice and queue show the forwarding path without claiming local inference", () => {
+  const { u, day, js } = page();
+  day.voice_compute = "relay";
+  js("render()");
+  assert.match(u.connection.textContent, /语音转发已配置/);
+  assert.match(js("recordingNotice()"), /电脑转发给 Qwen3 语音服务器/);
+  day.voice_compute = "waiting";
+  day.recordings[0].state = "queued";
+  js("render()");
+  assert.match(u.stage.innerHTML, /等待语音转发恢复/);
+  assert.doesNotMatch(u.stage.innerHTML, /本地转写|电脑转写中/);
+  day.asr = false;
+  js("render()");
+  assert.match(u.connection.textContent, /语音转发待配置/);
+});
+
+test("keep the recap error and retry time visible alongside previous highlights", () => {
+  const { day, js } = page();
+  day.daily = { state: "error", error: "整理超时" };
+  day.failed_recordings = [{ id: "a1", start_ms: at }];
+  const out = js('tab="cards";cards()');
+  assert.match(out, /已保留 1 条高光 · 整理超时/);
+  assert.match(out, /data-retry="a1"/);
+  assert.match(out, /重新处理 12:00:00/);
+});
+
+test("new recordings are clean-only, old originals remain accessible", async () => {
   const { u, clip, day, js } = page();
   assert.match(u.stage.innerHTML, /点文字回听/);
   assert.doesNotMatch(u.stage.innerHTML, /本地千问初稿|0\.6B|data-edit-line/);
@@ -214,6 +244,65 @@ test("session continuity, one-line edits, undo and local rematch", async () => {
   assert.deepEqual(calls[2], ["/api/speakers/c1", {}]);
 });
 
+test("member choices precede session numbers and submit an ID without enrolling a sample", async () => {
+  const { day, line, u, js, calls } = page();
+  day.family = true;
+  line.member_options = [{ id: 16, name: "小<雨>", role: "孩子" }];
+  await js('transcriptAction({dataset:{speaker:"5"}})');
+  assert.equal(u["speaker-family"].hidden, false);
+  assert.match(u["speaker-members"].innerHTML, /小&lt;雨&gt;.*孩子/);
+  assert.ok(html.indexOf('id="speaker-members"') < html.indexOf('id="speaker-options"'));
+  const pick = () => u["speaker-members"].onclick({ target: { closest: () => ({ dataset: { memberId: "16" } }) } });
+  pick();
+  assert.equal(u["speaker-name"].value, "小<雨>");
+  await u["speaker-form"].onsubmit({preventDefault(){}});
+  await js('transcriptAction({dataset:{speaker:"5"}})');
+  pick();
+  u["speaker-name"].oninput();
+  await u["speaker-form"].onsubmit({preventDefault(){}});
+  assert.deepEqual(calls, [["/api/line/5/speaker",{member_id:16}],["/api/line/5/speaker",{label:"小<雨>"}]]);
+});
+
+test("day and all-history voice matching use distinct scopes and never rerun ASR", async () => {
+  const { day, u, js, calls } = page();
+  day.family = true;
+  await u["identify-all"].onclick();
+  assert.equal(calls.length, 0);
+  js("confirm=()=>true");
+  await u["identify-day"].onclick();
+  await u.members.onclick();
+  await u["identify-all"].onclick();
+  assert.deepEqual(calls, [
+    ["/api/members/rematch", {scope:"day",day:day.day}],
+    ["/api/members/rematch", {scope:"all"}],
+  ]);
+  const job = {...backfill("done", 10), scope:"all", corrected:2, revoked:1, unchanged:3};
+  day.backfill = job;
+  js("memberManager.progress(day.backfill)");
+  assert.match(u["family-counts"].textContent, /修正 2 句.*撤销误配 1 句/);
+});
+
+test("member roles can be chosen explicitly when a member is added", async () => {
+  const { day, u, calls } = page();
+  day.family = true;
+  await u.members.onclick();
+  u["member-name"].value = "称呼";
+  u["member-role"].value = "爸爸";
+  await u["family-new"].onsubmit({preventDefault(){}});
+  assert.deepEqual(calls, [["/api/members", {name:"称呼",role:"爸爸"}]]);
+});
+
+test("a multi-clip highlight links both original lines, favorites stay separately accessible", () => {
+  const { day, high, js } = page();
+  day.paged = true;
+  high.sources = [{first_line:5,start_ms:at},{first_line:12,start_ms:at+5000}];
+  day.highlights.push({...high,id:"archived",title:"已收藏旧版",active:0});
+  const out = js('tab="cards";cards()');
+  assert.match(out,/data-source-line="5".*data-source-line="12"/);
+  assert.doesNotMatch(out,/已收藏旧版/);
+  assert.match(js('tab="stars";cards()'),/已收藏旧版/);
+});
+
 test("older cloud-only server must not advertise local processing", () => {
   const { js, day, u } = page();
   delete day.cloud_asr;
@@ -226,8 +315,8 @@ test("older cloud-only server must not advertise local processing", () => {
   assert.doesNotMatch(u.stage.innerHTML, /本地千问初稿|0\.6B|data-edit-line/);
 });
 
-function upgraded() {
-  const p = page();
+function upgraded(storage) {
+  const p = page(storage);
   p.day.family = true;
   Object.assign(p.line, {
     text_version: 0,
@@ -597,4 +686,675 @@ test("unready clips, changed scope, and failed requests cannot produce false del
   assert.equal(u["remove-error"].textContent, "请稍后重试");
   assert.equal(u["remove-undo"].hidden, true);
   assert.equal(u["confirm-remove"].disabled, false);
+});
+
+// Synthetic API. Only the current page is sent to this view, regardless of
+// how many items there are in the recording or the rest of the day.
+function pagedDiary(storage) {
+  const p = upgraded(storage);
+  const { day, ctx, u, js, clip, line, high } = p;
+  const reads = [], timers = new Map();
+  let counter = 0;
+  ctx.setTimeout = (fn) => {
+    timers.set(++counter, fn);
+    return counter;
+  };
+  ctx.clearTimeout = (id) => timers.delete(id);
+  const tick = () => timers.get(js("poll"))();
+  ctx.document.getElementById = (id) => u[id] || null;
+  ctx.document.createElement = () => ({ content: { children: [] } });
+  u.stage.children = [];
+  const base = {
+    ...day, paged: true, revision: "first", busy: false, voice_compute: "relay",
+    recording_count: 1441, duration_ms: 3600000, line_count: 6509, session_count: 230,
+    highlight_count: 1, trash_count: 1227, hidden_count: 2169, clip_delete: true,
+    recordings: [], highlights: [], lines: [], clips: [], hidden: [], hidden_clips: [],
+  };
+  const items = Array.from({length: 1441}, (_, i) => ({
+    ...clip, id: "clip" + i, name: "客厅", preview: i === 1440 ? "最后一条 <积木>" : "摘要 " + i,
+    speakers: ["妈妈"], session_number: 1, session_index: i + 1, session_size: 1441,
+    line_count: 120, day_line_count: 120,
+  }));
+  const removed = {
+    ...clip, name: "旧录音<&>", start_ms: at - 86400000, end_ms: at - 86400000 + 2000,
+    line_count: 0, deleted_at: at / 1000, expires_at: at / 1000 + 30 * 86400, remaining_days: 29,
+  };
+  const api = ctx.fetch;
+  ctx.fetch = async (path, opts) => {
+    if (opts.method || path === "/api/members") return api(path, opts);
+    const url = new URL(path, "http://localhost");
+    reads.push(url);
+    const get = (name) => url.searchParams.get(name);
+    const offset = Number(get("offset")), limit = Number(get("limit"));
+    const response = (value) => ({ ok: true, json: async () => structuredClone(value) });
+    const head = { ...base, day: get("day") || day.day, limit, offset };
+    switch (url.pathname) {
+      case "/api/records": {
+        const matched = get("q") ? [{ ...items[1440], match_line_id: 119 }] : items;
+        const clips = matched.slice(offset, offset + limit);
+        return response({ ...head, recordings: day.recordings, clips,
+          total: matched.length, has_more: offset + limit < matched.length });
+      }
+      case "/api/records/lines": {
+        const clip = items.find((item) => item.id === get("clip"));
+        const start = get("target_line") ? Math.floor((Number(get("target_line")) - 1) / limit) * limit : offset;
+        const lines = Array.from({length: 120}, (_, i) => ({
+          ...line, id: i + 1, clip: clip.id, text: i === 118 ? "最后一条 <积木>" : "正文 " + i,
+        })).slice(start, start + limit);
+        return response({ day: head.day, clip, lines, offset: start, limit, total: 120, has_more: start + limit < 120 });
+      }
+      case "/api/day/status":
+        return response({ revision: base.revision, busy: base.busy, voice_compute: base.voice_compute, backfill: base.backfill });
+      case "/api/day":
+        assert.equal(get("view"), "summary");
+        return response({ ...head, highlights: [high] });
+      case "/api/hidden":
+        return response({ ...head, total: 1, hidden: [{ ...line, text: "system" }] });
+      case "/api/trash":
+        return response({ ...head, total: 1, hidden_clips: [removed] });
+      default: assert.fail(path);
+    }
+  };
+  js("data=null");
+  return { ...p, base, items, reads, tick, timers };
+}
+
+test("large days start with bounded summaries and expand only a single page of requested sentences", async () => {
+  const { u, js, reads } = pagedDiary();
+  await js("load()");
+  assert.deepEqual(reads.map((r) => r.pathname), ["/api/records"]);
+  assert.equal(js("data.clips.length"), 20);
+  assert.equal(js("data.lines.length"), 0);
+  assert.match(u.stats.innerHTML, /1441.*1时0分.*1<\/b><small>精彩片段/);
+  assert.match(u.stage.innerHTML, /展开 120 句/);
+  assert.doesNotMatch(u.stage.innerHTML, /data-edit-line|正文 1/);
+  assert.match(u["record-pages"].innerHTML, /第 73 \/ 73 页/);
+  await js("records.changePage(20)");
+  assert.match(u.stage.innerHTML, /会话 1（21\/1441）/);
+  assert.doesNotMatch(u.stage.innerHTML, /data-expand="clip0"/);
+  await js('records.expand("clip20")');
+  assert.equal(reads.at(-1).searchParams.get("clip"), "clip20");
+  assert.equal(js("data.lines.length"), 50);
+  await js('records.expand("clip20", 50)');
+  assert.equal(js("data.lines[0].id"), 51);
+  assert.equal(js("data.lines.length"), 50);
+  assert.match(js("recordings()"), /51–100 \/ 120 句/);
+  await js('records.expand("clip20")');
+  assert.equal(js("data.lines.length"), 0);
+  assert.equal(reads.length, 4);
+  await js('load(data.day,{view:"cards"})');
+  assert.match(u.stage.innerHTML, /整理高光/);
+  assert.match(u.stage.innerHTML, /选中的一小段/);
+});
+
+test("a search reaches the last clip and its last sentence page and escapes user text", async () => {
+  const { js, u, reads } = pagedDiary();
+  await js("load()");
+  u["record-query"].value = "<积木>";
+  await u["record-search"].onsubmit({ preventDefault() {} });
+  assert.equal(reads.at(-1).searchParams.get("q"), "<积木>");
+  assert.match(u.stage.innerHTML, /<mark>&lt;积木&gt;<\/mark>/);
+  assert.doesNotMatch(u.stage.innerHTML, /<积木>/);
+  await js('records.expand("clip1440")');
+  assert.equal(reads.at(-1).searchParams.get("target_line"), "119");
+  assert.equal(js("data.lines[0].id"), 101);
+  assert.match(js("recordings()"), /data-edit-line="119"/);
+  await u["clear-search"].onclick();
+  assert.equal(js("data.total"), 1441);
+  assert.equal(js("data.lines.length"), 0);
+  assert.equal(u["record-query"].value, "");
+});
+
+test("unchanged task status does not reload records, a change preserves playback, editing and search input", async () => {
+  const { js, u, base, tick, reads, line } = pagedDiary();
+  base.busy = true;
+  await js("load()");
+  await js('records.expand("clip0", 50)');
+  js('sentenceEditor.open(55);play({dataset:{mode:"clean",play:"clip0",line:"55"}})');
+  u.audio.currentTime = 0.61;
+  u["line-text"].value = "未保存";
+  u["record-query"].value = "正在输入";
+  await tick();
+  assert.deepEqual(reads.map((r) => r.pathname), ["/api/records", "/api/records/lines", "/api/day/status"]);
+  base.busy = false;
+  base.revision = "second";
+  line.refine = {state: "done", text: "候选"};
+  await tick();
+  assert.equal(reads.at(-2).searchParams.get("target_clip"), "clip0");
+  assert.equal(reads.at(-1).searchParams.get("target_line"), "55");
+  assert.equal(js("data.lines[0].id"), 51);
+  assert.equal(u["line-panel"].open, true);
+  assert.equal(u["line-text"].value, "未保存");
+  assert.equal(u["line-result"].textContent, "候选");
+  assert.equal(u["record-query"].value, "正在输入");
+  assert.equal(u.audio.currentTime, 0.61);
+  assert.equal(u.audio.paused, false);
+});
+
+test("only a clip confirmation that disclosed the retention period acknowledges 30-day deletion", async () => {
+  const { js, u, calls } = pagedDiary();
+  await js("load()");
+  await js('records.expand("clip0")');
+  js("sentenceEditor.open(5)");
+  u["delete-line"].onclick();
+  await u["confirm-remove"].onclick();
+  js('removals.open("clip","clip0")');
+  assert.match(u["remove-note"].textContent, /30 天内可恢复.*无法再恢复/);
+  await u["confirm-remove"].onclick();
+  assert.deepEqual(calls, [
+    ["/api/line/5/delete", { confirm: true }],
+    ["/api/clip/clip0/delete", { confirm: true, retention_days: 30 }],
+  ]);
+});
+
+test("trash and hidden lists are separate, deletion explains expiry and restoration targets one item", async () => {
+  const { js, u, calls } = pagedDiary();
+  await js("load()");
+  js('removals.open("clip","clip0")');
+  assert.match(u["remove-note"].textContent, /30 天内可恢复.*降噪录音和原声/);
+  u["remove-panel"].close();
+  await js('records.expand("clip0")');
+  js("sentenceEditor.open(5)");
+  u["delete-line"].onclick();
+  assert.match(u["remove-scope"].textContent, /整段录音会保留/);
+  assert.doesNotMatch(u["remove-note"].textContent, /30 天/);
+  u["remove-panel"].close();
+  u["line-panel"].close();
+  await js('load(data.day,{view:"trash"})');
+  assert.match(u.stage.innerHTML, /全部日期/);
+  assert.match(u.stage.innerHTML, /旧录音&lt;&amp;&gt;/);
+  assert.match(u.stage.innerHTML, /2026-12-28.*12:00:00/);
+  assert.match(u.stage.innerHTML, /删除于 2026-12-29 12:00:00 · 2027-01-28 12:00:00 到期/);
+  assert.match(u.stage.innerHTML, /剩余 29 天/);
+  assert.doesNotMatch(u.stage.innerHTML, /恢复这句/);
+  await js('removals.restore("clip","c1")');
+  await js('load(data.day,{view:"removed"})');
+  assert.match(u.stage.innerHTML, /system/);
+  assert.doesNotMatch(u.stage.innerHTML, /剩余|到期|恢复本段/);
+  await js('removals.restore("line","5")');
+  assert.deepEqual(calls, [["/api/clip/c1/restore", { confirm: true }], ["/api/line/5/restore", { confirm: true }]]);
+});
+
+test("a late detail response cannot appear after changing dates", async () => {
+  const { js, ctx } = pagedDiary();
+  await js("load()");
+  const api = ctx.fetch;
+  let finish;
+  ctx.fetch = (path, opts) => path.startsWith("/api/records/lines")
+    ? new Promise((resolve) => { finish = () => resolve(api(path, opts)); })
+    : api(path, opts);
+  const pending = js('records.expand("clip0")');
+  await js('load("2026-12-30")');
+  finish();
+  await pending;
+  assert.equal(js("data.day"), "2026-12-30");
+  assert.equal(js("data.lines.length"), 0);
+});
+
+test("polling during a page turn preserves the reader's new page", async () => {
+  const { js, ctx, tick, base } = pagedDiary();
+  base.busy = true;
+  await js("load()");
+  await js('records.expand("clip0")');
+  const api = ctx.fetch;
+  let finish, started;
+  const waiting = new Promise((resolve) => { started = resolve; });
+  ctx.fetch = (path, opts) => path.startsWith("/api/records?")
+    ? new Promise((resolve) => {
+      finish = () => resolve(api(path, opts));
+      started();
+    })
+    : api(path, opts);
+  base.revision = "second";
+  const polling = tick();
+  await waiting;
+  await js('records.expand("clip0", 50)');
+  finish();
+  await polling;
+  assert.equal(js("data.lines[0].id"), 51);
+  assert.equal(js("data.revision"), "second");
+});
+
+test("cloud draft pages keep their absolute playback index without reloading all sentences", async () => {
+  const { js, items, reads, u } = pagedDiary();
+  items[0].refine = {
+    state: "done",
+    lines: Array.from({ length: 110 }, (_, i) => ({
+      start_ms: at + 1000 * i, end_ms: at + 1000 * (i + 1), text: "云端" + i,
+    })),
+  };
+  await js("load()");
+  await js('records.expand("clip0")');
+  await js('transcriptAction({dataset:{item:"clip0",draft:"cloud"}})');
+  assert.doesNotMatch(js("recordings()"), /data-line="cloud-50"/);
+  await js('records.expand("clip0", 50)');
+  assert.match(js("recordings()"), /data-line="cloud-50"/);
+  assert.doesNotMatch(js("recordings()"), /data-line="cloud-0"/);
+  js('play({dataset:{mode:"clean",play:"clip0",line:"cloud-50"}})');
+  assert.equal(u.audio.currentTime, 49.7);
+  assert.equal(reads.length, 2);
+});
+
+test("a refreshed page leaves an unchanged visible clip in place and compensates for movement above it", () => {
+  const { ctx, js, u } = pagedDiary();
+  const unchanged = { id: "clip-c1", isEqualNode: (other) => other.id === "clip-c1",
+    getBoundingClientRect: () => ({ top: 150, bottom: 320 }) };
+  const rect = { top: 150 };
+  const before = { isEqualNode: () => false, replaceWith() { rect.top += 20; } };
+  u.stage.children = [before, unchanged];
+  u.stage.querySelectorAll = () => [unchanged];
+  ctx.document.createElement = () => ({ content: { children: [{ dataset: {} }, { id: "clip-c1" }] } });
+  ctx.document.getElementById = (id) => id === "clip-c1" ? { getBoundingClientRect: () => rect } : null;
+  const shifts = [];
+  ctx.window = { scrollBy(x, y) { shifts.push([x, y]); } };
+  js('records.paint("",true)');
+  assert.deepEqual(shifts, [[0, 20]]);
+});
+
+const listen = (js, line = "1") =>
+  js(`play({dataset:{mode:"clean",play:"clip0",line:"${line}"}})`);
+
+test("short sentences show fractional time and feedback immediately, then buffer, pause, resume and finish", async () => {
+  const { js, u, line } = pagedDiary();
+  line.end_ms = line.start_ms + 640;
+  await js("load()");
+  await js('records.expand("clip0")');
+  assert.match(js("recordings()"), /<time>12:00:10<small>0\.64 秒<\/small>/);
+  const state = u["audio-state"], audio = u.audio;
+  const pending = listen(js);
+  assert.equal(u.player.hidden, false);
+  assert.equal(u["audio-enhance"].checked, true);
+  assert.equal(audio.src, "/api/audio/line/1?enhance=1&format=mp3");
+  assert.equal(u["audio-download"].href, "/api/audio/line/1");
+  assert.equal(u["audio-download"].download, "line-1.wav");
+  assert.match(u["now-sub"].textContent, /单句 · 0\.64 秒/);
+  assert.match(state.textContent, /加载/);
+  await pending;
+  assert.equal(state.textContent, "播放中");
+  audio.readyState = 1;
+  audio.onwaiting();
+  assert.match(state.textContent, /缓冲/);
+  audio.onplaying();
+  audio.currentTime = 0.31;
+  await listen(js);
+  assert.equal(audio.paused, true);
+  assert.equal(state.textContent, "已暂停");
+  await listen(js);
+  assert.equal(audio.paused, false);
+  assert.equal(audio.currentTime, 0.31);
+  audio.paused = audio.ended = true;
+  audio.onended();
+  assert.equal(state.textContent, "已播完");
+  await listen(js);
+  assert.equal(audio.currentTime, 0);
+});
+
+test("only the listening preference persists and changing it keeps the position without unpausing", async () => {
+  const values = new Map();
+  const storage = {
+    getItem: (key) => values.get(key),
+    setItem: (key, value) => values.set(key, value),
+  };
+  const { js, u, calls } = pagedDiary(storage);
+  await js("load()");
+  await js('play({dataset:{mode:"clean",play:"clip0"}})');
+  assert.equal(u.audio.src, "/api/audio/clip0/clean?enhance=1&format=mp3");
+  assert.equal(u["audio-download"].href, "/api/audio/clip0/clean");
+  u.audio.currentTime = 35.12;
+  u["audio-enhance"].checked = false;
+  u["audio-enhance"].onchange();
+  assert.equal(u.audio.src, "/api/audio/clip0/clean?format=mp3");
+  assert.equal(u.audio.paused, false);
+  assert.equal(u.audio.currentTime, 35.12);
+  assert.deepEqual([...values], [["diary.enhanceQuiet", "off"]]);
+  const reopened = pagedDiary(storage);
+  await reopened.js("load()");
+  await reopened.js('records.expand("clip0")');
+  await listen(reopened.js);
+  assert.equal(reopened.u.audio.src, "/api/audio/line/1?format=mp3");
+  u.audio.pause();
+  u.audio.onpause();
+  u["audio-enhance"].checked = true;
+  u["audio-enhance"].onchange();
+  assert.equal(u.audio.src, "/api/audio/clip0/clean?enhance=1&format=mp3");
+  assert.equal(u.audio.paused, true);
+  assert.equal(u.audio.currentTime, 35.12);
+  assert.equal(u["audio-state"].textContent, "已暂停");
+  await js('play({dataset:{mode:"original",play:"clip0"}})');
+  assert.equal(u.audio.src, "/api/audio/clip0/original?format=mp3");
+  assert.equal(u["audio-download"].href, "/api/audio/clip0/original");
+  assert.equal(u["audio-option"].hidden, true);
+  await js('load(data.day, {view:"cards"})');
+  await js('play({dataset:{mode:"highlight",play:"h1"}})');
+  assert.equal(u.audio.src, "/api/audio/h1/highlight?format=mp3");
+  assert.equal(u["audio-download"].href, "/api/audio/h1/highlight");
+  assert.equal(u["audio-option"].hidden, true);
+  assert.deepEqual(calls, []);
+});
+
+test("editor and speaker use enhanced listening, paid review confirmations keep the untouched source", async () => {
+  const { js, u, calls } = pagedDiary();
+  await js("load()");
+  await js('records.expand("clip0")');
+  js("sentenceEditor.open(1)");
+  assert.equal(u["line-audio"].src, "/api/audio/line/1?enhance=1&format=mp3");
+  assert.equal(u["line-download"].href, "/api/audio/line/1");
+  u["request-line"].onclick();
+  assert.equal(u["confirm-audio"].src, "/api/audio/line/1");
+  u["confirm-line"].close();
+  u["line-speaker"].onclick();
+  assert.equal(u["speaker-audio"].src, "/api/audio/line/1?enhance=1&format=mp3");
+  await u["speaker-listen"].onclick();
+  assert.equal(u["speaker-state"].textContent, "播放中");
+  u["speaker-enhance"].checked = false;
+  u["speaker-enhance"].onchange();
+  assert.equal(u["line-audio"].src, "/api/audio/line/1?format=mp3");
+  assert.equal(u["speaker-audio"].src, "/api/audio/line/1?format=mp3");
+  assert.equal(u["line-enhance"].checked, false);
+  u["speaker-panel"].close();
+  u["line-enhance"].checked = true;
+  u["line-enhance"].onchange();
+  u["line-panel"].close();
+  assert.equal(u["line-download"].hidden, true);
+  await js('transcriptAction({dataset:{kind:"clip",refine:"clip0"}})');
+  assert.equal(u["refine-audio"].src, "/api/audio/clip0/clean");
+  assert.deepEqual(calls, []);
+});
+
+test("late play results cannot alter the new sentence or resume after a pause or close", async () => {
+  const { js, u } = pagedDiary();
+  await js("load()");
+  await js('records.expand("clip0")');
+  const pending = [], state = u["audio-state"];
+  u.audio.play = function () {
+    this.paused = false;
+    return new Promise((resolve, reject) => pending.push({ resolve, reject }));
+  };
+  const first = listen(js), second = listen(js, "2");
+  pending[0].reject(new Error("old source failed"));
+  await first;
+  assert.equal(u.audio.src, "/api/audio/line/2?enhance=1&format=mp3");
+  assert.match(state.textContent, /加载/);
+  assert.equal(u["audio-retry"].hidden, true);
+  await listen(js, "2");
+  pending[1].resolve();
+  await second;
+  assert.equal(state.textContent, "已暂停");
+  assert.equal(u.audio.paused, true);
+  const next = listen(js, "3");
+  u.stop.onclick();
+  pending[2].reject(new Error("closed"));
+  await next;
+  assert.equal(u.player.hidden, true);
+  assert.equal(state.textContent, "");
+  assert.equal(u["audio-retry"].hidden, true);
+});
+
+test("failed start and later media errors offer a retry for the same source even after paging", async () => {
+  const { js, u } = pagedDiary();
+  await js("load()");
+  await js('records.expand("clip0")');
+  const audio = u.audio, retry = u["audio-retry"], original = audio.play;
+  audio.play = () => Promise.reject(new Error("offline"));
+  await listen(js);
+  assert.equal(u["audio-state"].textContent, "播放失败");
+  assert.equal(retry.hidden, false);
+  await js("records.changePage(20)");
+  audio.play = original;
+  await retry.onclick();
+  assert.equal(audio.src, "/api/audio/line/1?enhance=1");
+  assert.equal(u["audio-state"].textContent, "播放中");
+  assert.equal(retry.hidden, true);
+  audio.error = { code: 2 };
+  audio.onerror();
+  assert.equal(retry.hidden, false);
+  audio.error = null;
+  await retry.onclick();
+  assert.equal(retry.hidden, true);
+  assert.equal(u["audio-state"].textContent, "播放中");
+});
+
+test("a silent connection and repeated stalls have one timeout, then the same sentence retries as WAV", async () => {
+  const { js, u, line, timers } = pagedDiary();
+  line.end_ms = line.start_ms + 2440;
+  await js("load()");
+  await js('records.expand("clip0")');
+  const audio = u.audio, retry = u["audio-retry"], original = audio.play;
+  let abort;
+  audio.play = function () {
+    this.paused = false;
+    return new Promise((resolve, reject) => { abort = reject; });
+  };
+  const request = listen(js);
+  const [deadline] = timers.values();
+  assert.match(u["now-sub"].textContent, /2\.44 秒/);
+  audio.readyState = 0;
+  audio.onwaiting();
+  audio.onstalled();
+  assert.deepEqual([...timers.values()], [deadline]);
+  deadline();
+  assert.equal(audio.paused, true);
+  assert.equal(retry.hidden, false);
+  assert.equal(retry.textContent, "用 WAV 重试");
+  assert.equal(u["audio-state"].textContent, "加载超时");
+  audio.play = original;
+  await retry.onclick();
+  abort(new Error("cancelled prior attempt"));
+  await request;
+  assert.equal(audio.src, "/api/audio/line/1?enhance=1");
+  assert.equal(u["audio-state"].textContent, "播放中");
+  assert.equal(timers.size, 0);
+});
+
+test("buffer deadline respects pauses and newer clips, and a long clip retries from the stall", async () => {
+  const { js, u, timers } = pagedDiary();
+  await js("load()");
+  await js('records.expand("clip0")');
+  const audio = u.audio;
+  await listen(js);
+  audio.readyState = 1;
+  audio.onwaiting();
+  const [old] = timers.values();
+  await listen(js);
+  assert.equal(timers.size, 0);
+  await js('play({dataset:{mode:"clean",play:"clip0"}})');
+  old();
+  assert.equal(u["audio-state"].textContent, "播放中");
+  audio.currentTime = 35.24;
+  audio.onstalled();
+  const [deadline] = timers.values();
+  deadline();
+  audio.currentTime = 0;
+  await u["audio-retry"].onclick();
+  assert.equal(audio.src, "/api/audio/clip0/clean?enhance=1");
+  assert.equal(audio.currentTime, 35.24);
+});
+
+function backfill(state, scanned = 0) {
+  return {
+    state, revision: state + scanned, total: 10, pending: 10 - scanned, scanned,
+    matched: Math.max(0, scanned - 3), skipped: Math.min(scanned, 3), insufficient_voice: 1, uncertain: 2,
+  };
+}
+
+test("valid samples determine eligibility, and enrollment keeps the original untouched audio", async () => {
+  const { js, u, familyData, base } = pagedDiary();
+  base.backfill = familyData.backfill = backfill("insufficient");
+  familyData.members = [{
+    id: 9, name: "爸爸", enabled: true, sample_count: 3, valid_samples: 1,
+    samples: [], ready: false,
+  }];
+  await js("load()");
+  await js('records.expand("clip0")');
+  await u.members.onclick();
+  assert.match(u["family-stage"].textContent, /尚无已启用的成员/);
+  assert.match(u["family-list"].innerHTML, /1 条有效样本（共 3 条）/);
+  assert.match(u["family-list"].innerHTML, /还需 1 句有效样本/);
+  u["family-panel"].close();
+  await js("memberManager.open(data.lines[0])");
+  assert.equal(u["family-progress"].hidden, true);
+  assert.match(u["member-select"].innerHTML, /爸爸 · #9 · 有效 1 句/);
+  assert.equal(u["enroll-audio"].src, "/api/audio/line/1");
+  assert.equal(u["member-consent"].checked, false);
+});
+
+test("historical matching reports results without rebuilding profiles and refreshes open sentences on completion", async () => {
+  const { js, u, base, line, tick, reads, familyData } = pagedDiary();
+  base.busy = true;
+  base.backfill = familyData.backfill = backfill("queued");
+  familyData.members = [{ id: 1, name: "妈妈", enabled: true, sample_count: 2, valid_samples: 2, ready: true, samples: [] }];
+  await js("load()");
+  await js('records.expand("clip0", 50)');
+  await u.members.onclick();
+  assert.match(u["family-stage"].textContent, /等待匹配/);
+  u["member-name"].value = "正在输入";
+  u["family-list"].innerHTML = "编辑中的表单";
+  base.backfill = backfill("running", 4);
+  base.revision = "second";
+  await tick();
+  assert.equal(u["family-meter"].value, 4);
+  assert.equal(u["family-meter"].max, 10);
+  assert.match(u["family-counts"].textContent, /已检查 4 \/ 10 句/);
+  assert.equal(reads.filter((r) => r.pathname === "/api/records/lines").length, 1);
+  line.speaker = "妈妈";
+  base.backfill = backfill("done", 10);
+  base.revision = "third";
+  base.busy = false;
+  await tick();
+  assert.equal(u["member-name"].value, "正在输入");
+  assert.equal(u["family-list"].innerHTML, "编辑中的表单");
+  assert.match(u["family-stage"].textContent, /匹配完成/);
+  assert.match(u["family-counts"].textContent, /新匹配 7 句/);
+  assert.match(u["family-skipped"].textContent, /1 句有效语音不足.*2 句无法可靠判断/);
+  assert.equal(js("data.lines[0].id"), 51);
+  assert.equal(js("data.lines[0].speaker"), "妈妈");
+  assert.equal(reads.at(-1).searchParams.get("offset"), "50");
+});
+
+test("phone pairing on the new Tailscale address explains the switch and keeps the current origin", async () => {
+  const { ctx, u } = page();
+  ctx.location = new URL("http://100.96.1.2:18776");
+  ctx.fetch = async (path) => ({
+    ok: true, json: async () => path === "/api/recorders" ? { devices: [], apk: true } : { code: "123456" },
+  });
+  for (const handler of ctx.document.clicks)
+    await handler({target: { closest: (s) => s === "#phones, [data-phones]" ? u.phones : null }});
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.match(u["phone-network"].textContent, /Tailscale.*切换服务器.*待传录音/);
+  await u["new-pair"].onclick({currentTarget: u["new-pair"]});
+  assert.equal(u["pair-address"].value, "http://100.96.1.2:18776#123456");
+});
+
+test("continuous reader keeps 100 visible sentences per batch and discards distant pages both ways", async () => {
+  const {js,ctx}=page();
+  ctx.AbortController=AbortController;
+  const {windowFor}=js("timeline");
+  const source=Array.from({length:5825},(_,i)=>({id:i+1,start_ms:at+Math.floor(i/2)*10,clip:i%2?"a":"b"}));
+  const batch=offset=>({
+    day:"2026-12-29",total:source.length,offset,limit:100,
+    lines:source.slice(offset,offset+100),timeline_revision:"fixed"
+  });
+  const calls=[];
+  const view=windowFor(batch(0),async offset=>{
+    calls.push(offset);return batch(offset);
+  },()=>{},assert.fail);
+  const points=()=>[...view.pages.keys()].sort((a,b)=>a-b);
+  await view.move(0);
+  assert.deepEqual(points(),[0,1]);
+  assert.deepEqual(calls,[100]);
+  await view.move(1);
+  await view.move(2);
+  assert.deepEqual(points(),[1,2,3]);
+  assert.deepEqual(calls,[100,200,300]);
+  await view.move(2);
+  assert.equal(calls.length,3);
+  const seen=[];
+  for(let n=0;n<=view.last;n++){
+    await view.move(n);
+    assert.ok(points().length<=3);
+    seen.push(...view.pages.get(n).lines);
+  }
+  assert.deepEqual(seen,source);
+  assert.equal(view.pages.get(58).lines.length,25);
+  assert.deepEqual(points(),[57,58]);
+  for(let n=view.last;n>=0;n--) {
+    await view.move(n);
+    assert.ok(points().every(k=>Math.abs(k-n)<=1));
+  }
+  assert.deepEqual(points(),[0,1]);
+  view.close();
+  assert.equal(view.pages.size,0);
+});
+
+test("nearby requests are coalesced and a stale generation cannot populate a changed day",async()=>{
+  const {js,ctx}=page();
+  ctx.AbortController=AbortController;
+  const {windowFor}=js("timeline");
+  const first={day:"2026-12-29",offset:0,total:6500,timeline_revision:"A"};
+  const resolvers=new Map(),signals=new Map(),errors=[];
+  const view=windowFor(first,(offset,signal)=>new Promise(resolve=>{
+    assert.ok(!resolvers.has(offset));
+    resolvers.set(offset,resolve);signals.set(offset,signal);
+  }),()=>{},(e,n)=>errors.push([e,n]));
+  const initial=view.move(0);
+  await view.move(0);
+  assert.equal(resolvers.size,1);
+  const jumped=view.move(41);
+  assert.equal(signals.get(100).aborted,true);
+  resolvers.get(100)({...first,offset:100});
+  await initial;
+  assert.equal(view.pages.size,0);
+  resolvers.get(4100)({...first,offset:4100});
+  resolvers.get(4000)({...first,offset:4000,timeline_revision:"B"});
+  resolvers.get(4200)({...first,offset:4200,day:"2026-12-30"});
+  await jumped;
+  assert.deepEqual([...view.pages.keys()],[41]);
+  assert.deepEqual(errors,[[null,40],[null,42]]);
+  view.close();
+});
+
+test("timeline navigation sends one locator with the full date, search, speaker and order",()=>{
+  const {js}=page();
+  const fn=js("timeline.path");
+  const filters={q:"你&我",speaker:"爸爸、妈妈",starred:true,order:"desc"};
+  for(const [name,val,key] of [["line",996,"target_line"],["clip","file-1","target_clip"],["last",true,"last"],["at",at,"at_ms"],["offset",200,"offset"]]){
+    const u=new URL(fn("2026-12-29",filters,{[name]:val}),"http://test.invalid/");
+    assert.equal(u.pathname,"/timeline");
+    assert.deepEqual(Object.fromEntries(u.searchParams),{
+      day:"2026-12-29",limit:"100",q:"你&我",speaker:"爸爸、妈妈",starred:"true",order:"desc",[key]:String(val)
+    });
+  }
+});
+
+test("reading, filtering, and jumping reuse one day's highlight metadata. No audio is fetched",async()=>{
+  const {js,ctx,day,high}=page();
+  const calls=[];
+  ctx.fetch=async(path)=>{
+    calls.push(path);
+    const value=path.startsWith("/api/timeline?")
+      ? {...day,lines:[],highlights:[],total:0,offset:0,highlight_count:1}
+      : {...day,highlights:[high]};
+    return {ok:true,json:async()=>value};
+  };
+  const fresh=await js('reader.fetchPage("2026-12-29","clips",{},false)');
+  assert.equal(calls.length,2);
+  ctx.timelineData=fresh;
+  js("data=timelineData");
+  calls.length=0;
+  await js('reader.fetchPage(data.day,"clips",{q:"对话"},true)');
+  await js('reader.fetchPage(data.day,"clips",{last:true},true)');
+  assert.equal(calls.length,2);
+  assert.ok(calls.every(p=>p.startsWith("/api/timeline?")));
+  await js('reader.fetchPage("2026-12-30","clips",{},false)');
+  assert.equal(calls.length,4);
+  assert.ok(calls[3].startsWith("/api/day?"));
+  assert.ok(!calls.some(p=>p.includes("/audio/")));
+});
+
+test("offline privacy notice does not claim forwarding", () => {
+  const {day,js}=page();
+  day.voice_route="local";
+  day.voice_compute="local";
+  assert.match(js("recordingNotice()"),/离线初转/);
+  assert.doesNotMatch(js("recordingNotice()"),/转发给/);
 });

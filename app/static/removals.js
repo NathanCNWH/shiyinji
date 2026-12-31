@@ -30,9 +30,13 @@ const removals = (() => {
     $("#removed-tab").hidden = !enabled;
     if (!enabled && tab === "removed") tab = "clips";
     const { clips, lines } = hiddenItems();
-    const count = clips.length + lines.length;
-    $("#removed-count").hidden = !count;
-    $("#removed-count").textContent = count > 99 ? "99+" : String(count);
+    $("#trash-tab").hidden = !data.paged || !clipsEnabled();
+    const count = data.hidden_count ?? clips.length + lines.length;
+    for (const [id, n] of [["removed", count], ["trash", data.trash_count]]) {
+      const badge = $("#" + id + "-count");
+      badge.hidden = !n;
+      badge.textContent = n > 99 ? "99+" : String(n || 0);
+    }
   }
   function hideUndo() {
     latest = null;
@@ -86,43 +90,49 @@ const removals = (() => {
     const line = kind === "line";
     const rec = line ? null : data.recordings.find((r) => r.id === item.parent);
     const scope = summary(kind, item);
-    selection = { kind, id: item.id, day: data.day, scope, version: item.text_version, onDeleted };
-    $("#remove-title").textContent = line ? "删除这句？" : "删除本段？";
+    const retention = !line && data.paged;
+    selection = { kind, id: item.id, day: data.day, scope, version: item.text_version, onDeleted, retention };
+    $("#remove-title").textContent = line ? "隐藏这句？" : data.paged ? "将本段移入回收站？" : "隐藏本段？";
     $("#remove-range").textContent = scope;
     $("#remove-item").textContent = line ? item.text : rec ? recordingName(rec) : "录音片段";
     $("#remove-scope").textContent = line
-      ? "只隐藏这句话，其余对话不受影响。"
-      : "只隐藏这个录音片段，同一场对话的其他片段不受影响。恢复本段时，此前单独删除的句子仍会隐藏。";
+      ? "只隐藏这句话，整段录音会保留。可随时在当天的「已隐藏」中恢复。"
+      : "只操作这个录音片段，同一场对话的其他片段不受影响。恢复后，此前单独隐藏的句子仍会隐藏。";
+    $("#remove-note").textContent = retention
+      ? "30 天内可恢复。到期后自动删除本段的降噪录音和原声，无法再恢复。已有高光、收藏和声音样本会保留。"
+      : "以后整理高光时会跳过已隐藏的内容。已有高光、收藏、声音样本和已保存的编辑会保留。";
     $("#remove-unsaved").hidden = !dirty;
     $("#remove-error").hidden = true;
-    submit.textContent = line ? "确认删除这句" : "确认删除本段";
-    player.pause();
+    submit.textContent = line ? "确认隐藏这句" : data.paged ? "移入回收站" : "确认隐藏本段";
+    mainPlayback.pause();
     panel.showModal();
     panel.scrollTop = 0;
   }
 
   function list() {
     const { clips, lines } = hiddenItems();
-    const count = [
-      clips.length && `${clips.length} 个录音片段`,
-      lines.length && `${lines.length} 句单独移除的文字`,
-    ]
-      .filter(Boolean)
-      .join(" · ");
-    const head = `<p class="guide">${text(data.day)} · ${count}。${
-      clips.length ? "恢复片段后，原先单独删除的句子仍在这里，可另行恢复。" : "恢复后可在「录音与文字」中查看。"
-    }</p>`;
+    const trash = tab === "trash";
+    const head = trash
+      ? `<div class="bar lead"><p>全部日期 · 共 ${data.total} 段。删除满 30 天后自动清理录音，无法恢复。</p>
+         <button data-refresh>刷新</button></div>`
+      : `<p class="guide">${text(data.day)} · 已隐藏 ${data.hidden_count ?? (lines.length + clips.length)} 条。可随时恢复，隐藏不会删除录音。</p>`;
     if (!clips.length && !lines.length)
-      return empty(
-        "这一天没有已移除的记录",
-        "可以切换日期查看其他记录。",
+      return head + empty(
+        trash ? "回收站是空的" : "当天没有已隐藏的记录",
+        trash ? "这里会显示最近 30 天删除的录音片段。" : "可以切换日期查看其他记录。",
         '<button data-tab="clips">返回录音与文字</button>',
       );
     function row(kind, item) {
       const line = kind === "line";
-      return `<article class="paper removed-item">
+      const stamp = (sec) => ts(sec * 1000).replace("T", " ");
+      const remaining = item.remaining_days > 0 ? `剩余 ${item.remaining_days} 天` : "即将到期";
+      const expiry = trash
+        ? `<small>删除于 ${stamp(item.deleted_at ?? item.removed_at)} · ${stamp(item.expires_at)} 到期</small>
+           <span class="pill${item.remaining_days <= 3 ? " muted-badge" : ""}">${remaining}</span>`
+        : "";
+      return `<article class="paper removed-item" id="removed-${kind}-${text(item.id)}">
         <div class="bar"><div><h3>${line ? "单句 · " + text(item.speaker || "待确认") : "录音片段 · " + text(recordingName(item))}</h3>
-          <small>${text(summary(kind, item))}</small></div>
+          <small>${text(summary(kind, item))}</small>${expiry}</div>
           <button data-restore="${text(item.id)}" data-restore-kind="${kind}" ${pending ? "disabled" : ""}>${line ? "恢复这句" : "恢复本段"}</button>
         </div>${line ? `<p>${text(item.text)}</p>` : ""}
       </article>`;
@@ -132,7 +142,7 @@ const removals = (() => {
   function offerUndo(item) {
     hideUndo();
     latest = item;
-    $("#undo-note").textContent = item.kind === "line" ? "已移除这句话" : "已移除本段录音";
+    $("#undo-note").textContent = item.kind === "line" ? "已隐藏这句话" : data.paged ? "已移入回收站" : "已隐藏本段录音";
     undo.hidden = false;
     timeout = setTimeout(hideUndo, 6500);
   }
@@ -162,11 +172,12 @@ const removals = (() => {
       summary(kind, current) !== item.scope
     ) {
       panel.close();
-      return toast("这条记录已有变化，请重新核对后再删除。");
+      return toast("这条记录已有变化，请重新核对后再操作。");
     }
     busyUI(true);
     try {
-      await api(`${kind}/${encodeURIComponent(id)}/delete`, { confirm: true });
+      const body = item.retention ? { confirm: true, retention_days: 30 } : { confirm: true };
+      await api(`${kind}/${encodeURIComponent(id)}/delete`, body);
     } catch (e) {
       if (panel.open) {
         $("#remove-error").textContent = e instanceof TypeError ? "操作结果未确认，请刷新核对。" : e.message;
@@ -197,10 +208,11 @@ const removals = (() => {
       await api(`${kind}/${encodeURIComponent(id)}/restore`, { confirm: true });
       if (matches) hideUndo();
       if (data?.day !== day) return;
-      toast(kind === "clip" ? "已恢复本段。单独删除的句子仍保留在「已移除」。" : "已恢复这句话。");
+      toast(kind === "clip" ? "已恢复本段。单独隐藏的句子仍保留在「已隐藏」。" : "已恢复这句话。");
       await load(day);
     } catch (e) {
       say(e);
+      if (data?.day === day && [404, 410].includes(e.status)) await load(day).catch(say);
       return;
     } finally {
       busyUI(false);

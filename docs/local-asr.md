@@ -1,6 +1,6 @@
-# 本地千问初转
+# 默认离线转写与讲话人匹配
 
-初转使用 Qwen3-ASR 0.6B 的 CPU INT8 版本。主服务负责定位真实语音区间，独立 Python 子进程负责转写。初转过程中不调用外部服务。模型缺失、进程错误或超时会报告失败，恢复后可以手动重试。使用已配置的外部文字服务整理高光、手动调用云端复转属于另外两条流程。
+未设置 `DIARY_VOICE_CONFIG` 时，初转使用 Qwen3-ASR 0.6B 的 CPU INT8 版本。主服务负责定位真实语音区间，独立 Python 子进程负责转写。初转过程中不调用外部服务。模型缺失、进程错误或超时会报告失败，恢复后可以手动重试。使用已配置的外部文字服务整理高光、手动调用云端复转属于另外两条流程。
 
 ## 本机目录
 
@@ -43,7 +43,7 @@ private/local-asr/
 
 使用同一套独立解释器和 [sherpa-onnx 说话人识别模型](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models) 中的 3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx。保存为 speakers/campplus.onnx。此版本 SHA-256 为 e6af4d4c444f3dab01d991bb9b7d5af98eb979e329f6c8880a19d5553561ed25。模型文件在本地使用，不要求额外账号。
 
-程序依据清晰人声特征在单次会话内分组，编号本身不代表身份。0.5.0 以上可自愿登记样本，启用[新录音的跨日成员匹配](usage.md)。为避免跨段误合并，约一秒以内的短答通常需要人工确认。讲话人模型不可用时初转和高光仍能运行。恢复模型后可在录音页发起重新匹配。备份 SQLite 时应将声纹特征和转写视为私人数据。
+程序依据清晰人声特征在单次会话内分组，编号本身不代表身份。0.5.0 以上可自愿登记样本，启用[跨日期成员匹配和历史复核](usage.md)。为避免跨段误合并，约一秒以内的短答通常需要人工确认。讲话人模型不可用时初转和高光仍能运行。恢复模型后可在录音页发起重新匹配。备份 SQLite 时应将声纹特征和转写视为私人数据。
 
 ## Linux 与容器
 
@@ -54,6 +54,14 @@ python3.12 -m venv private/local-asr/qwen/.venv
 private/local-asr/qwen/.venv/bin/python -m pip install numpy==2.6.0 sherpa-onnx==2.0.4 sherpa-onnx-core==2.0.4
 ```
 
+直接运行时请为独立解释器创建可写的 `qwen/cache` 和 `qwen/tmp` 目录。
+
 使用仓库提供的 Dockerfile 时，镜像构建会创建独立解释器并安装上面的依赖。Compose 只挂载 `private/local-asr/qwen/models` 和 `private/local-asr/speakers` 两个权重目录，不要把宿主机虚拟环境挂到容器内。构建依赖和下载模型需要联网。模型就绪后本地转写可离线使用。
 
 使用其他设备部署前，按模型作者的要求确认硬件、许可证和用途。没有权重时 Web 界面和配对服务仍可启动，本地转写会等待。
+
+## 切换为私网语音转发
+
+如果已有独立的语音识别服务器，可按[转发说明](../tools/README.md)配置。设置 `DIARY_VOICE_CONFIG` 后，日记只使用该转发路径。即使指定文件错误，也不会自动切换到另一套模型。讲话人识别依旧使用本机的 CAM++，需保留独立解释器和对应权重。
+
+`GET /api/health` 中的 `voice_route` 表示选择的路径，取值为 `local` 或 `relay`。`voice_compute` 可显示 `waiting`，表示模型未装好、转发配置不可用或正在等待重试。健康检查不执行转写，实际可用性请用获准的短录音验证。

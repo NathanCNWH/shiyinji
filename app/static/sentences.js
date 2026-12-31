@@ -5,6 +5,7 @@ const sentenceEditor = (() => {
     confirmPanel = $("#confirm-line");
   const audio = $("#line-audio"),
     preview = $("#confirm-audio");
+  const linePlayback = playback(audio, "line");
   const field = $("#line-text"),
     save = $("#save-line"),
     request = $("#request-line");
@@ -80,14 +81,15 @@ const sentenceEditor = (() => {
     if (!familyEnabled() || edit) return;
     const line = data.lines.find((l) => String(l.id) === String(id));
     if (!line) return;
-    player.pause();
+    mainPlayback.pause();
     edit = { id: line.id, version: line.text_version, saved: line.text, saving: false, submitting: false };
+    reader.lineActions(line);
     field.value = line.text;
     $("#line-initial").textContent = line.initial_text;
     $("#line-range").textContent = range(line);
     $("#line-duration").textContent = duration(line);
     audio.hidden = !validRange(line);
-    if (!audio.hidden) audio.src = "/api/audio/line/" + line.id;
+    if (!audio.hidden) linePlayback.setSource({ url: "/api/audio/line/" + line.id, enhance: data.paged });
     panel.showModal();
     panel.scrollTop = 0;
     refresh();
@@ -106,7 +108,7 @@ const sentenceEditor = (() => {
     const line = find(),
       current = edit;
     if (!line || $("#delete-line").disabled || !removals.linesEnabled()) return;
-    audio.pause();
+    linePlayback.pause();
     removals.open("line", line.id, changed(), () => {
       if (current === edit) panel.close();
     });
@@ -124,20 +126,20 @@ const sentenceEditor = (() => {
   $("#line-speaker").onclick = () => {
     const line = find();
     if (!line) return;
-    audio.pause();
+    linePlayback.pause();
     openSpeaker(line);
   };
   $("#register-sample").onclick = () => {
     const line = find();
     if (!line) return;
-    audio.pause();
+    linePlayback.pause();
     memberManager.open(line);
   };
 
   request.onclick = () => {
     const line = find();
     if (!line || request.disabled || line.refine?.state === "done" || !validRange(line)) return;
-    audio.pause();
+    linePlayback.pause();
     if (!data.cloud_asr) {
       toast("请先配置百炼密钥，再确认复转。");
       return settings().catch(say);
@@ -214,10 +216,10 @@ const sentenceEditor = (() => {
   };
   panel.onclose = () => {
     edit = null;
-    clearAudio(audio);
+    linePlayback.clear();
     field.value = "";
     for (const id of ["line-initial", "line-result", "line-latest", "confirm-quote", "line-speaker"])
       $("#" + id).textContent = "";
   };
-  return { open, refresh };
+  return { open, refresh, current: () => edit?.id };
 })();

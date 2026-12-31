@@ -1,4 +1,4 @@
-"""Run a single durable queue. Never use model-generated text as a quotation."""
+"""Independent durable queues. Never use model-generated text as a quotation."""
 
 import hashlib
 import json
@@ -8,7 +8,19 @@ import threading
 import time
 from datetime import date
 
-from . import audio, cloud, diary_ext, local_asr, members, review, speakers
+from . import (
+    audio,
+    cloud,
+    diary_ext,
+    highlights,
+    local_asr,
+    member_backfill,
+    members,
+    remote_voice,
+    retention,
+    review,
+    speakers,
+)
 from .store import Store, bounds, day_of, now, providers
 
 log = logging.getLogger("diary")
@@ -93,33 +105,40 @@ def enqueue_due(store):
 def _delta(rows, state):
     grouped = {}
     for r in rows:
-        grouped.setdefault(r["recording_id"], []).append(
-            [r["id"], r["text"], r["speaker"]]
-        )
+        entry = [r["id"], r["text"], r["speaker"]]
+        if r.get("member_role"):
+            entry.append(r["member_role"])
+        grouped.setdefault(r["recording_id"], []).append(entry)
     hashes = {
         k: hashlib.sha256(json.dumps(v, ensure_ascii=False).encode()).hexdigest()
         for k, v in grouped.items()
     }
     previous = state.get("done", {})
-    return [
-        r for r in rows if previous.get(r["recording_id"]) != hashes[r["recording_id"]]
-    ], hashes
+    changed = {
+        cid
+        for cid in previous.keys() | hashes.keys()
+        if previous.get(cid) != hashes.get(cid)
+    }
+    return changed, hashes
 
 
-def _finish_window(db, day, state, hashes):
+def _finish_window(db, day, state, hashes, outcome, backlog):
+    # A manual full-day request clears the cursor. Subsequent backlog catch-up
+    # only sends changed clips and keeps the same cutoff, even across restarts.
+    cursor = {"done": hashes}
     if state.get("until"):
         slot = state["until"]
-        _stamp(
-            db,
-            day,
-            {
-                "done": hashes,
-                "slot": slot,
-                "closed": slot >= bounds(date.fromisoformat(day))[1],
-            },
-        )
-    else:
-        _stamp(db, day, {"done": hashes})
+        cursor.update(slot=slot, closed=slot >= bounds(date.fromisoformat(day))[1])
+        if backlog:
+            cursor["until"] = slot
+    elif backlog:
+        cursor["resume"] = True
+    _stamp(db, day, cursor)
+    db.execute(
+        "UPDATE daily SET state=?,error='',stamp=? WHERE day=? AND state='working'",
+        (outcome, int(time.time()), day),
+    )
+    return outcome
 
 
 def set_state(store, rid, state, error=""):
@@ -129,7 +148,23 @@ def set_state(store, rid, state, error=""):
         )
 
 
-def process_recording(store, rec):
+def _draft_windows(part, sentences):
+    """Validate the entire response before deciding whether audio may be skipped."""
+    if not isinstance(sentences, list):
+        raise cloud.CloudError("转写结果不完整，已保留音频，请重试。")
+    windows = []
+    for sentence in sentences:
+        text = sentence["text"]
+        start = part["start_ms"] + sentence["start_ms"]
+        end = min(part["end_ms"], part["start_ms"] + sentence["end_ms"])
+        if not isinstance(text, str) or start < part["start_ms"] or end <= start:
+            raise cloud.CloudError("转写内容或时间与录音不符，已保留音频，请重试。")
+        if any(ch.isalnum() for ch in text):
+            windows.append((start, end, sentence["speaker"], text))
+    return windows
+
+
+def process_recording(store, rec, *, defer_speakers=False):
     rid = rec["id"]
     src = store.root / "inbox" / rid
     folder = store.root / "audio" / rid
@@ -174,7 +209,7 @@ def process_recording(store, rec):
             return
     # The import is a private temporary copy; never touch the user's own file.
     src.unlink(missing_ok=True)
-    if not local_asr.available():
+    if not remote_voice.enabled() and not local_asr.available():
         set_state(store, rid, "waiting")
         return
     with store.db() as db:
@@ -183,40 +218,80 @@ def process_recording(store, rec):
         ).fetchall()
     for part in todo:
         set_state(store, rid, "transcribing")
-        sentences = local_asr.transcribe(folder / part["clean"])
+        windows = _draft_windows(part, local_asr.transcribe(folder / part["clean"]))
+        # Empty and filler-only drafts share the guarded path. A single real
+        # answer or a system placeholder keeps the full source recording.
+        skip_candidate = all(retention.filler(row[3]) for row in windows)
         with store.db() as db:
+            # Serialize only the commit with the recap's last snapshot, never ASR.
+            db.execute("BEGIN IMMEDIATE")
             for date_key in {day_of(part["start_ms"]), day_of(part["end_ms"] - 1)}:
                 db.execute(
                     "UPDATE daily SET state='queued' WHERE day=? AND state IN ('pending','partial')",
                     (date_key,),
                 )
-            for s in sentences:
-                start = part["start_ms"] + s["start_ms"]
-                end = min(part["end_ms"], part["start_ms"] + s["end_ms"])
-                if start < part["start_ms"] or end <= start or not s["text"].strip():
-                    continue
-                db.execute(
+            skipped = skip_candidate and retention.skip_empty(db, part["id"])
+            if skipped:
+                windows = []
+            changed_days = set()
+            for start, end, speaker, text in windows:
+                inserted = db.execute(
                     "INSERT INTO lines(clip,start_ms,end_ms,speaker,text) VALUES(?,?,?,?,?)",
-                    (part["id"], start, end, s["speaker"], s["text"]),
+                    (part["id"], start, end, speaker, text),
                 )
-                # Invalidate only this day, including late arrivals from a retry.
+                if retention.placeholder(text) or retention.filler(text):
+                    db.execute(
+                        "INSERT INTO line_deletions(line_id,deleted_at) VALUES(?,?)",
+                        (inserted.lastrowid, int(time.time())),
+                    )
+                    continue
+                changed_days.add(day_of(start))
+            for changed_day in changed_days:
+                # New audio must not continuously retry a failed provider.
                 db.execute(
-                    "DELETE FROM daily WHERE day=? AND state NOT IN ('queued','working')",
-                    (day_of(start),),
+                    "DELETE FROM daily WHERE day=? AND state IN ('ready','empty')",
+                    (changed_day,),
                 )
+            # Existing first-pass marker differentiates diary drafts from legacy cloud trials.
             db.execute(
                 "INSERT OR IGNORE INTO local_transcripts(clip) VALUES(?)", (part["id"],)
             )
             db.execute("UPDATE clips SET done=1 WHERE id=?", (part["id"],))
-            if sentences:
+            if windows:
                 db.execute(
                     "INSERT OR IGNORE INTO speaker_jobs(clip,state) VALUES(?,'queued')",
                     (part["id"],),
                 )
-        if sentences:
+        if skipped:
+            # An ASR/transaction failure must never release the retry source.
+            retention.purge_clip(store, part["id"])
+        elif windows and not defer_speakers:
             set_state(store, rid, "matching")
             review.match(store, part["id"])
-    set_state(store, rid, "ready")
+    with store.db() as db:
+        retained = db.execute(
+            """SELECT 1 FROM clips WHERE parent=? AND id NOT IN
+               (SELECT clip FROM clip_deletions WHERE deleted_at=0) LIMIT 1""",
+            (rid,),
+        ).fetchone()
+        db.execute(
+            "UPDATE recordings SET state=?,error='' WHERE id=?",
+            ("ready" if retained else "silent", rid),
+        )
+
+
+def _redactor(aliases):
+    names = sorted({v for v in aliases if v}, key=lambda s: (-len(s), s))
+    pattern = re.compile("|".join(map(re.escape, names))) if names else None
+    tokens = {}
+
+    def alias(name):
+        return tokens.setdefault(name, f"人物{len(tokens) + 1}")
+
+    def mask(text):
+        return pattern.sub(lambda m: alias(m[0]), text) if pattern else text
+
+    return alias, mask
 
 
 def _model_rows(rows, aliases):
@@ -225,188 +300,189 @@ def _model_rows(rows, aliases):
     Mask literal occurrences of known names in the text as well. This does
     not anonymize arbitrary speech. Original quotes are read separately.
     """
-    names = sorted({v for v in aliases if v}, key=lambda s: (-len(s), s))
-    pattern = re.compile("|".join(map(re.escape, names))) if names else None
-    tokens = {}
-
-    def alias(name):
-        return tokens.setdefault(name, f"人物{len(tokens) + 1}")
-
+    alias, mask = _redactor(aliases)
     items = []
     for r in rows:
         speaker = r["speaker"]
         if speaker not in ("未确认", "待确认", "未知", ""):
             speaker = alias(speaker)
-        text = r["text"]
-        if pattern:
-            text = pattern.sub(lambda m: alias(m[0]), text)
+        role = r.get("member_role")
+        if r.get("member_id") and role and role in members.ROLES:
+            speaker = f"{speaker}（{role}）"
         # Keep local keys solely for aliasing in cloud._chunks.
         items.append(
             {
                 "id": r["id"],
                 "recording_id": r["recording_id"],
+                "dialogue_id": r.get("dialogue_id", r["recording_id"]),
                 "start_ms": r["start_ms"],
                 "end_ms": r["end_ms"],
                 "session_id": r["session_id"],
                 "speaker_linked": r["speaker_linked"],
                 "speaker": speaker,
-                "text": text,
+                "text": mask(r["text"]),
             }
         )
     return items
+
+
+_WINDOW = """WHERE start_ms>=? AND start_ms<? AND end_ms<=?
+    AND id NOT IN (SELECT line_id FROM line_deletions)
+    AND clip NOT IN (SELECT clip FROM clip_deletions)"""
 
 
 def render_day(store, day):
     lo, hi = bounds(date.fromisoformat(day))
     with store.db() as db:
         state = _cursor(db, day)
-        until = state.get("until", hi)
-        incremental = bool(state.get("until"))
-        completed = db.execute(
-            "SELECT 1 FROM highlights WHERE day=? AND active=1 LIMIT 1", (day,)
-        ).fetchone()
+        until = state.get("until", hi + 300000)
+        incremental = bool(state.get("until") or state.get("resume"))
+        window = (lo, hi, until)
         rows = [
             dict(r)
             for r in db.execute(
-                """SELECT id,clip AS recording_id,start_ms,end_ms,speaker,text
-            FROM lines WHERE start_ms>=? AND start_ms<? AND end_ms<=?
-            AND id NOT IN (SELECT line_id FROM line_deletions) AND clip NOT IN (SELECT clip FROM clip_deletions) ORDER BY start_ms,id""",
-                (lo, hi, until if incremental else hi + 300000),
+                f"""SELECT id,clip AS recording_id,start_ms,end_ms,speaker,text
+                    FROM lines {_WINDOW} ORDER BY start_ms,id""",
+                window,
             )
         ]
         review.effective_texts(db, rows)
         speakers.annotate(db, rows)
         aliases = members.aliases(db)
-        has_audio = db.execute(
-            """SELECT 1 FROM clips c JOIN recordings r ON c.parent=r.id
-                WHERE c.end_ms>? AND c.start_ms<? AND c.done=0 LIMIT 1""",
-            (lo, hi),
-        ).fetchone()
-    changed, hashes = _delta(rows, state)
-    if incremental:
-        rows = changed
+        clips = highlights.timeline(db, rows, lo, hi)
+        snapshot = {r["id"] for r in rows}
+        changed, hashes = _delta(rows, state)
+        known = []
+        if incremental:
+            rows, stale, previous = highlights.incremental(db, day, rows, changed)
+            _, mask = _redactor(aliases)
+            known = [
+                dict(
+                    start_ms=h["start_ms"],
+                    **{key: mask(h[key]) for key in ("title", "category", "reason")},
+                )
+                for h in previous
+            ]
     main, second = providers(store.config())
-    if not rows:
-        with store.db() as db:
-            _finish_window(db, day, state, hashes)
-        return "pending" if has_audio else "ready" if completed else "empty"
-    if not all(main):
+    if rows and not all(main):
         return "waiting"
-    selected = cloud.pick(_model_rows(rows, aliases), main, second)
-    by_id = {r["id"]: r for r in rows}
-    assets = []
-    clean_assets = []
-    for choice in selected[:5]:
-        a, b = by_id.get(choice["start_id"]), by_id.get(choice["end_id"])
-        if (
-            not a
-            or not b
-            or a["recording_id"] != b["recording_id"]
-            or not 0 < b["end_ms"] - a["start_ms"] <= 90000
-        ):
-            raise cloud.CloudError("入选句子与原录音不匹配，请重新整理。")
-        with store.db() as db:
-            clip = db.execute(
-                "SELECT * FROM clips WHERE id=?", (a["recording_id"],)
-            ).fetchone()
-        selection = [
-            s
-            for s in rows
-            if s["recording_id"] == clip["id"]
-            and (a["start_ms"], a["id"])
-            <= (s["start_ms"], s["id"])
-            <= (b["start_ms"], b["id"])
-        ]
-        quote = "\n".join(s["text"] for s in selection)
-        ident = hashlib.sha256(
-            f"{clip['id']}-{a['id']}-{b['id']}".encode()
-        ).hexdigest()[:24]
-        start = max(clip["start_ms"], a["start_ms"] - 2500)
-        end = min(clip["end_ms"], max(s["end_ms"] for s in selection) + 3200)
-        target = store.root / "highlights" / day / (ident + ".wav")
-        if not target.exists():
-            clean_assets.append((ident,))
-            audio.cut(
-                store.root / "audio" / clip["parent"] / clip["clean"],
-                target,
-                start - clip["start_ms"],
-                end - clip["start_ms"],
-            )
-        assets.append(
-            (
-                ident,
-                day,
-                clip["id"],
-                start,
-                end,
-                choice["title"],
-                choice["category"],
-                choice["reason"],
-                quote,
-                a["id"],
-                b["id"],
-            )
-        )
-    with store.db() as db:
+    selected = (
+        cloud.pick(_model_rows(rows, aliases), main, second, known) if rows else []
+    )
+    with (
+        highlights.export(store, day, rows, clips, selected) as (
+            assets,
+            clean_assets,
+            links,
+        ),
+        store.db() as db,
+    ):
         db.execute("BEGIN IMMEDIATE")
         # A sentence may have been hidden or revised during a long model request.
         actual = [
-            dict(r)
-            for r in db.execute(
-                """SELECT id, text FROM lines WHERE start_ms>=? AND start_ms<?
-                              AND id NOT IN (SELECT line_id FROM line_deletions) AND clip NOT IN (SELECT clip FROM clip_deletions)""",
-                (lo, hi),
-            )
+            dict(r) for r in db.execute(f"SELECT id,text FROM lines {_WINDOW}", window)
         ]
-        review.effective_texts(db, actual)
+        if rows:
+            review.effective_texts(db, actual)
         current = {r["id"]: r["text"] for r in actual}
         if any(current.get(r["id"]) != r["text"] for r in rows):
             raise cloud.CloudError("整理时记录已更改，未写入旧结果。请重新整理。")
-        _finish_window(db, day, state, hashes)
         if incremental:
-            # Keep unrelated windows and saved favorites.
-            db.executemany(
-                "UPDATE highlights SET active=0 WHERE day=? AND clip=?",
-                [(day, cid) for cid in {r["recording_id"] for r in rows}],
-            )
+            db.executemany("UPDATE highlights SET active=0 WHERE id=?", stale)
         else:
             db.execute("UPDATE highlights SET active=0 WHERE day=?", (day,))
         db.executemany(
             """INSERT INTO highlights(id,day,clip,start_ms,end_ms,title,category,reason,quote,first_line,last_line)
           VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET active=1,
-          title=excluded.title,category=excluded.category,reason=excluded.reason""",
+          title=excluded.title,category=excluded.category,reason=excluded.reason,
+          quote=excluded.quote""",
             assets,
         )
         db.executemany(
             "INSERT OR IGNORE INTO clean_highlights(highlight) VALUES(?)", clean_assets
         )
+        db.executemany(
+            "INSERT OR IGNORE INTO recap_cursor(day,stamp) VALUES(?,?)", links
+        )
+        # An explicit removal wins even if a recap started before the click.
+        db.executemany(
+            """UPDATE highlights SET active=0 WHERE id=? AND EXISTS
+               (SELECT 1 FROM recap_cursor WHERE day=?)""",
+            [(a[0], "omit:" + a[0]) for a in assets],
+        )
         has_results = db.execute(
             "SELECT 1 FROM highlights WHERE day=? AND active=1 LIMIT 1", (day,)
         ).fetchone()
-    return "partial" if has_audio else ("ready" if has_results else "empty")
+        has_audio = db.execute(
+            "SELECT 1 FROM clips WHERE end_ms>? AND start_ms<? AND done=0 LIMIT 1",
+            (lo, min(hi, until)),
+        ).fetchone()
+        # An ASR commit during the external request must not be marked processed.
+        if current.keys() - snapshot:
+            outcome = "queued"
+        elif has_audio:
+            outcome = "partial" if rows else "pending"
+        else:
+            outcome = "ready" if has_results else "empty"
+        # A queued inbox item may not have any clips yet.
+        backlog = (
+            outcome in ("pending", "partial", "queued")
+            or db.execute(
+                """SELECT 1 FROM recordings WHERE start_ms>=? AND start_ms<?
+               AND state IN ('queued','working') LIMIT 1""",
+                (lo, min(hi, until)),
+            ).fetchone()
+        )
+        return _finish_window(db, day, state, hashes, outcome, backlog)
 
 
-def run_one(store):
-    # Explicit requests must not sit behind an entire backlog of phone uploads.
-    if review.run_one(store):
+def run_one(store, lane="all"):
+    """One consumer per lane. A synchronous caller can drain all three in order."""
+    if lane in ("review", "all") and review.run_one(store):
         return True
+    if lane == "review":
+        # Yield to explicit requests and new matches after every bounded page.
+        return member_backfill.run_batch(store)
+    rec = daily = None
     with store.db() as db:
-        rec = db.execute(
-            "SELECT * FROM recordings WHERE state='queued' ORDER BY rowid LIMIT 1"
-        ).fetchone()
-        daily = db.execute(
-            "SELECT day FROM daily WHERE state='queued' ORDER BY day LIMIT 1"
-        ).fetchone()
+        if lane in ("voice", "all"):
+            rec = db.execute(
+                "SELECT * FROM recordings WHERE state='queued' ORDER BY rowid LIMIT 1"
+            ).fetchone()
+        if lane in ("daily", "all"):
+            daily = db.execute(
+                "SELECT day FROM daily WHERE state='queued' ORDER BY day LIMIT 1"
+            ).fetchone()
+        if not rec and not daily and (lane != "all" or not member_backfill.pending(db)):
+            return False
+    if rec and remote_voice.enabled() and not remote_voice.ready():
+        # Leave the original in the inbox; no decoding, writes or fallback.
+        # A blocked voice queue must still allow highlights for existing text.
+        rec = None
     if not rec and not daily:
-        return False
-    state, error = "error", ""
+        return lane == "all" and member_backfill.run_batch(store)
+    error = ""
     try:
         if rec:
-            process_recording(store, rec)
+            if lane == "voice":
+                process_recording(store, rec, defer_speakers=True)
+            else:
+                process_recording(store, rec)
             return True
         with store.db() as db:
-            db.execute("UPDATE daily SET state='working' WHERE day=?", (daily["day"],))
+            if not db.execute(
+                "UPDATE daily SET state='working' WHERE day=? AND state='queued'",
+                (daily["day"],),
+            ).rowcount:
+                return False
         state = render_day(store, daily["day"])
+        if state != "waiting":
+            return True  # published in the transaction with its cursor and highlights
+    except remote_voice.Unavailable:
+        if not rec:
+            raise
+        set_state(store, rec["id"], "queued", "等待语音转发恢复后继续转写。")
+        return False
     except (audio.AudioError, cloud.CloudError) as exc:
         error = str(exc)
     except Exception as exc:  # noqa: BLE001 - redact unknown provider errors and preserve the job
@@ -417,21 +493,34 @@ def run_one(store):
     else:
         with store.db() as db:
             db.execute(
-                "UPDATE daily SET state=?,error=?,stamp=? WHERE day=?",
-                (state, error, int(time.time()), daily["day"]),
+                "UPDATE daily SET state=?,error=?,stamp=? WHERE day=? AND state='working'",
+                (
+                    "error" if error else "waiting",
+                    error,
+                    int(time.time()),
+                    daily["day"],
+                ),
             )
     return True
 
 
-def loop(store: Store, stop: threading.Event):
-    due = 0
+def loop(store: Store, stop: threading.Event, lane="all"):
+    due = sweep = 0
+    after = ""
     while not stop.is_set():
+        if lane in ("review", "all") and time.monotonic() >= sweep:
+            try:
+                after = retention.purge_batch(store, after)
+            except Exception as exc:  # noqa: BLE001 - cleanup cannot block incoming work
+                log.warning("到期录音清理待重试，异常类型 %s", type(exc).__name__)
+                after = ""
+            sweep = time.monotonic() + (1 if after else 300)
         try:
-            if time.monotonic() >= due:
+            if lane in ("daily", "all") and time.monotonic() >= due:
                 enqueue_due(store)
                 due = time.monotonic() + 20
-            if not run_one(store):
+            if not run_one(store, lane):
                 stop.wait(0.8)
-        except Exception as e:  # noqa: BLE001 - the single background consumer must recover
+        except Exception as e:  # noqa: BLE001 - each consumer must recover
             log.warning("任务轮询未完成，异常类型 %s", type(e).__name__)
             stop.wait(3)

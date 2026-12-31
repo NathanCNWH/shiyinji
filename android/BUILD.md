@@ -6,9 +6,15 @@
 ./android/build.ps1 -SdkRoot $env:ANDROID_HOME -JdkHome $env:JAVA_HOME
 ```
 
-输出带有清单内版本号的文件，如 android/build/VoiceDiary-0.3.1.apk。验证版本和签名后再将它发布到本机服务正在使用的 android/build/family-voice-diary.apk。采用 apksigner 验证 v2 和 v3 签名。首次运行创建仅本机使用的签名，存放在 Git 忽略目录 private/android-signing。请在受保护的位置备份此目录，后续覆盖安装需要使用同一份签名。服务器的 DIARY_APK 指向最新安装包。飞牛部署时将签名 APK 以固定文件名 family-voice-diary.apk 发布到 updates 目录，该目录作为只读卷挂入容器。不要发布私钥。
+输出带有清单内版本号的文件，如 android/build/VoiceDiary-0.3.8.apk。验证版本和签名后再将它发布到本机服务正在使用的 android/build/family-voice-diary.apk。采用 apksigner 验证 v2 和 v3 签名。首次运行创建仅本机使用的签名，存放在 Git 忽略目录 private/android-signing。请在受保护的位置备份此目录，后续覆盖安装需要使用同一份签名。服务器的 DIARY_APK 指向最新安装包。NAS 部署时将签名 APK 以固定文件名 family-voice-diary.apk 发布到 updates 目录，该目录作为只读卷挂入容器。不要发布私钥。
 
 测试时运行 android/tests/PcmRecorderTest.java，以普通 Java 8 兼容模式编译、在本地运行。覆盖手动保存与取消、静音和瞬态声、低音量短句、间隔与停止、长段切分和风扇背景弱声。测试不需要麦克风。真机需另验录音权限、网络和系统后台行为。
+
+## 常驻人声检测
+
+版本 0.3.2 集成四种 ABI 的 WebRTC VAD 库。构建时保留 android/vendor/webrtc-vad 下的原生库、来源和许可文件。构建脚本将它们打包到 APK 中。音频采样率为 16 kHz，单声道。检测帧长 20 ms，最近 10 帧中至少 6 帧判为人声后触发录音。设备在本机完成检测，无需等待服务器。
+
+更新时先停止并保存当前收音，在「设置」手动检查更新，按系统提示覆盖安装，完成后重新开始常驻收音。请勿卸载或清除数据。真机验证应包含关屏运行、不同距离的轻声与短句、环境噪声以及断网补传。
 
 ## 服务器切换离线测试
 

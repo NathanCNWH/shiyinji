@@ -10,7 +10,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app import cloud, jobs, local_asr, main, review, speakers
+from app import cloud, jobs, main, remote_voice, review, speakers
 from app.store import TZ, Store
 
 DAY = "2026-03-01"
@@ -42,7 +42,7 @@ def api(tmp_path, monkeypatch):
         for field in ("BASE_URL", "API_KEY", "MODEL"):
             monkeypatch.setenv(prefix + field, "")
     monkeypatch.setattr(speakers, "available", lambda: False)
-    monkeypatch.setattr(local_asr, "available", lambda: False)
+    monkeypatch.setattr(remote_voice, "enabled", lambda: False)
     monkeypatch.setattr(cloud, "transcribe", Mock(return_value=[]))
     monkeypatch.setattr(cloud, "pick", Mock(return_value=[]))
     monkeypatch.setattr(
@@ -377,3 +377,202 @@ def test_batches_do_not_drop_or_mix_edits_or_review_results(api):
     assert rows[400]["text"] == "修改" and rows[400]["refine"] == {}
     assert rows[800]["text"] == "初稿" and rows[800]["refine"]["state"] == "queued"
     assert rows[-1]["text_version"] == 0
+
+
+def test_hearing_boost_is_only_for_listening_and_does_not_change_source(api):
+    st = api.app.state.store
+    path = clean(st)
+    before = path.read_bytes()
+    url = "/api/audio/line/1"
+    plain = api.get(url)
+    enhanced = api.get(url + "?enhance=1")
+    assert enhanced.status_code == 200 and enhanced.headers["accept-ranges"] == "bytes"
+    assert "no-store" in enhanced.headers["cache-control"]
+    assert (
+        len(plain.content)
+        == len(enhanced.content)
+        == int(enhanced.headers["content-length"])
+    )
+    with wave.open(io.BytesIO(enhanced.content)) as f:
+        assert f.getnframes() == 173 * 16
+        assert f.readframes(f.getnframes()) == (9 * 32).to_bytes(2, "little") * (
+            173 * 16
+        )
+    assert plain.content == api.get(url + "?enhance=0").content
+    assert (
+        api.get("/api/audio/clip/original?enhance=1").content
+        == path.with_name("original.wav").read_bytes()
+    )
+    assert path.read_bytes() == before
+    assert sorted(p.name for p in path.parent.iterdir()) == [
+        "clean.wav",
+        "original.wav",
+    ]
+    assert api.post("/api/refine/line/1", json=AUTH).is_success
+    captured = []
+    cloud.transcribe.side_effect = lambda p, key: captured.append(p.read_bytes()) or []
+    assert review.run_one(st)
+    assert captured == [plain.content]
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "/api/audio/line/3",
+        "/api/audio/line/3?enhance=1",
+        "/api/audio/clip/clean?enhance=1",
+    ],
+)
+def test_preview_single_range_seeks_match_full_read_even_mid_sample(api, url):
+    en = api.get(url)
+    assert en.status_code == 200
+    total = len(en.content)
+    assert total == int(en.headers["content-length"])
+    assert en.content[:4] == b"RIFF"
+    for value, lo, hi in [
+        ("0-1", 0, 2),
+        ("0-43", 0, 44),
+        ("41-50", 41, 51),
+        ("99-777", 99, 778),
+        ("16033-16068", 16033, 16069),
+        ("16046-", 16046, total),
+        ("-51", total - 51, total),
+        ("5-9999999", 5, total),
+        ("0-", 0, total),
+    ]:
+        response = api.get(url, headers={"Range": "bytes=" + value})
+        assert response.status_code == 206
+        assert response.headers["Content-Range"] == f"bytes {lo}-{hi - 1}/{total}"
+        assert int(response.headers["content-length"]) == hi - lo
+        assert response.content == en.content[lo:hi]
+    for invalid in ("-0", "1-0", f"{total}-", "bad"):
+        response = api.get(url, headers={"Range": "bytes=" + invalid})
+        assert response.status_code == 416
+        assert response.headers["Content-Range"] == "bytes */" + str(total)
+    ignored = api.get(url, headers={"Range": "bytes=0-1", "If-Range": "old"})
+    assert ignored.status_code == 200 and ignored.content == en.content
+
+
+def test_preview_gain_avoids_clipping_and_does_not_change_silence_or_normal_blocks(api):
+    import struct
+
+    path = clean(api.app.state.store)
+    blocks = [0, 15, 2600, -32768, 27800, 40]
+    samples = [n for n in blocks for _ in range(8000)] + [1]
+    samples[-3100] = -28000
+    src = struct.pack(f"<{len(samples)}h", *samples)
+    write(path, src)
+    url = "/api/audio/clip/clean?enhance=1"
+    result = api.get(url)
+    assert result.is_success
+    with wave.open(io.BytesIO(result.content)) as f:
+        assert f.getnframes() == len(samples)
+        out = struct.unpack(f"<{len(samples)}h", f.readframes(f.getnframes()))
+    assert not any(out[:8000])
+    assert out[12000] == 15 * 32
+    assert list(out[16000:40000]) == samples[16000:40000]
+    assert -28500 <= min(out[40000:]) <= -28000
+    assert 0 < out[-1] <= 32
+    assert (
+        api.get(url, headers={"Range": "bytes=48033-96045"}).content
+        == result.content[48033:96046]
+    )
+    path.write_bytes(path.read_bytes()[:-20])
+    assert api.get(url).status_code == 400
+
+
+def test_preview_does_not_allow_bypassing_hidden_or_recycled_items(api):
+    assert api.post("/api/line/1/delete", json=AUTH).is_success
+    assert api.get("/api/audio/line/1?enhance=1").status_code == 404
+    assert api.post(
+        "/api/clip/clip/delete", json={"confirm": True, "retention_days": 30}
+    ).is_success
+    assert api.get("/api/audio/clip/clean?enhance=1").status_code == 404
+    assert api.get("/api/audio/line/2?enhance=1").status_code == 404
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "/api/audio/line/3",
+        "/api/audio/clip/clean",
+        "/api/audio/clip/original",
+        "/api/audio/star/highlight",
+    ],
+)
+def test_compact_listen_has_consistent_ranges_and_no_files(api, url):
+    import shutil
+
+    if not shutil.which("ffmpeg"):
+        pytest.skip("No ffmpeg")
+    store = api.app.state.store
+    source = clean(store)
+    saved = source.read_bytes()
+    if "highlight" in url:
+        high = store.root / "highlights" / DAY / "star.wav"
+        high.parent.mkdir(exist_ok=True, parents=True)
+        high.write_bytes(saved)
+    old = api.get(url)
+    assert old.is_success and old.content.startswith(b"RIFF")
+    path = url + "?format=mp3"
+    encoded = api.get(path)
+    assert (
+        encoded.status_code == 200 and encoded.headers["content-type"] == "audio/mpeg"
+    )
+    assert (
+        encoded.content.startswith(b"\xff")
+        and len(encoded.content) < len(old.content) // 3
+    )
+    assert encoded.headers["accept-ranges"] == "bytes"
+    assert "no-store" in encoded.headers["cache-control"]
+    piece = api.get(path, headers={"Range": "bytes=135-310"})
+    assert piece.status_code == 206 and piece.content == encoded.content[135:311]
+    assert piece.headers["content-range"] == f"bytes 135-310/{len(encoded.content)}"
+    assert api.get(path, headers={"Range": "bytes=9999999-"}).status_code == 416
+    assert api.get(url + "?format=wav").content == old.content
+    assert api.get(url + "?format=other").status_code == 422
+    assert source.read_bytes() == saved and not list(store.root.rglob("*.mp3"))
+    assert not cloud.transcribe.called
+
+
+def test_compact_boost_is_not_cached_and_original_is_untouched(api, monkeypatch):
+    from app import playback
+
+    source = clean(api.app.state.store)
+    saved = source.read_bytes()
+    inputs = []
+
+    def encode(cmd, **kwargs):
+        inputs.append(kwargs["input"])
+        assert "pipe:0" in cmd and "pipe:1" in cmd and "-nostdin" in cmd
+        return Mock(stdout=b"\xff\xf3" + bytes(444))
+
+    monkeypatch.setattr(playback.subprocess, "run", encode)
+    src = "/api/audio/line/1?enhance=1&format=mp3"
+    assert api.get(src).is_success and api.get(src).is_success
+    assert len(inputs) == 2 and inputs[0] == inputs[1]
+    assert inputs[0] == (9 * 32).to_bytes(2, "little") * (173 * 16)
+    assert api.get("/api/audio/line/1?format=mp3").is_success
+    assert inputs[-1] == PCM[: 173 * 32]
+    assert source.read_bytes() == saved
+    assert api.post("/api/line/1/delete", json=AUTH).is_success
+    assert api.get(src).status_code == 404 and len(inputs) == 3
+
+
+def test_unavailable_codec_falls_back_without_losing_gain_or_range(api, monkeypatch):
+    from app import playback
+
+    run = Mock(side_effect=FileNotFoundError())
+    monkeypatch.setattr(playback.subprocess, "run", run)
+    for key in ("line/1", "clip/clean"):
+        raw = f"/api/audio/{key}?enhance=1"
+        pcm = api.get(raw).content
+        r = api.get(raw + "&format=mp3", headers={"Range": "bytes=0-199"})
+        assert r.status_code == 206 and r.headers["content-type"] == "audio/wav"
+        assert r.content == pcm[:200]
+    run.side_effect = None
+    run.return_value = Mock(stdout=b"")
+    assert api.get("/api/audio/clip/original?format=mp3").content.startswith(b"RIFF")
+    monkeypatch.setattr(playback, "_ENCODERS", Mock(acquire=Mock(return_value=False)))
+    assert api.get("/api/audio/line/2?format=mp3").content.startswith(b"RIFF")
+    assert run.call_count == 3

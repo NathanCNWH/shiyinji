@@ -70,7 +70,7 @@ def _measure(model, audio):
 
 
 def main():
-    request = json.loads(sys.stdin.buffer.read())
+    request = json.loads(sys.stdin.buffer.readline())
     config = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
         model=request["model"], num_threads=2, provider="cpu", debug=False
     )

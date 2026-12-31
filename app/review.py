@@ -8,10 +8,11 @@ import tempfile
 import wave
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Literal
 
-from fastapi import HTTPException, Response
+from fastapi import HTTPException, Request
 
-from . import audio, cloud, speakers
+from . import audio, cloud, playback, speakers
 
 log = logging.getLogger("diary")
 
@@ -180,7 +181,12 @@ def _target(store, db, kind, target):
 
 def install(app, store):
     @app.get("/api/audio/line/{lid}")
-    def listen(lid: str):
+    def listen(
+        lid: str,
+        request: Request,
+        enhance: bool = False,
+        format: Literal["wav", "mp3"] = "wav",
+    ):
         with store().db() as db:
             try:
                 row, path = _target(store(), db, "line", lid)
@@ -191,7 +197,9 @@ def install(app, store):
             _line_audio(row, path, data)
         except cloud.CloudError as exc:
             raise HTTPException(400, str(exc)) from None
-        return Response(data.getvalue(), media_type="audio/wav")
+        return playback.listen(
+            request, data.getvalue(), enhance=enhance, compact=format == "mp3"
+        )
 
     @app.post("/api/refine/{kind}/{target}")
     def refine(kind: str, target: str, data: dict):
@@ -297,11 +305,21 @@ def install(app, store):
 
     @app.post("/api/line/{lid}/speaker")
     def correct(lid: int, data: dict):
-        name = data.get("label")
+        if not 0 < lid < 2**63:
+            raise HTTPException(400, "无效的语句编号。")
+        if set(data) == {"member_id"}:
+            mid = data["member_id"]
+            if type(mid) is not int or not 0 < mid < 2**63:
+                raise HTTPException(400, "请选择有效的家庭成员。")
+            name = ""
+        elif set(data) == {"label"}:
+            name, mid = data["label"], None
+        else:
+            raise HTTPException(400, "请选择家庭成员或填写讲话人名称。")
         if not isinstance(name, str) or len(name.strip()) > 16:
             raise HTTPException(400, "请填写不超过 16 字的讲话人名称。")
         try:
-            speakers.correct(store(), lid, name.strip())
+            speakers.correct(store(), lid, name.strip(), member_id=mid)
         except (ValueError, LookupError):
             raise HTTPException(400, "请检查句子和讲话人名称。") from None
         return {"ok": True}
@@ -363,35 +381,55 @@ def decorate_lines(db, lines):
     _texts(db, lines, True)
 
 
-def decorate(db, clips, highlights):
-    """Read just the results for the selected day, never other days' transcripts."""
+def decorate(db, clips, highlights, *, summary=False):
+    """Fetch review metadata in batches. Full transcripts only belong in details."""
     for kind, items in (("clip", clips), ("highlight", highlights)):
-        for item in items:
-            r = db.execute(
-                "SELECT state,error,result FROM refinements WHERE kind=? AND target=?",
-                (kind, item["id"]),
-            ).fetchone()
-            item["refine"] = _refine_view(r)
-            if kind == "highlight":
-                item["has_original"] = not bool(
-                    db.execute(
-                        "SELECT 1 FROM clean_highlights WHERE highlight=?",
-                        (item["id"],),
-                    ).fetchone()
+        for start in range(0, len(items), 400):
+            batch = items[start : start + 400]
+            ids = [x["id"] for x in batch]
+            marks = ",".join("?" for _ in ids)
+            columns = "target,state,error" if summary else "target,state,error,result"
+            results = {
+                r["target"]: r
+                for r in db.execute(
+                    f"SELECT {columns} FROM refinements WHERE kind=? AND target IN ({marks})",
+                    (kind, *ids),
                 )
-            else:
-                item["has_original"] = bool(item["has_original"])
-                if not item["done"]:
-                    item["engine"] = "pending"
+            }
+            if kind == "highlight":
+                clean = {
+                    r[0]
+                    for r in db.execute(
+                        f"SELECT highlight FROM clean_highlights WHERE highlight IN ({marks})",
+                        ids,
+                    )
+                }
+            for item in batch:
+                r = results.get(item["id"])
+                if summary:
+                    item["refine"] = (
+                        {"state": r["state"], "error": r["error"]} if r else {}
+                    )
+                else:
+                    item["refine"] = _refine_view(r)
+                if kind == "highlight":
+                    item["has_original"] = item["id"] not in clean
+                else:
+                    item["has_original"] = bool(item["has_original"])
+                    if not item["done"]:
+                        item["engine"] = "pending"
 
 
 def match(store, clip):
+    """Run local speaker matching independently of the ASR relay."""
     with store.db() as db:
-        db.execute(
-            """INSERT INTO speaker_jobs(clip,state) VALUES(?,'working')
-                    ON CONFLICT(clip) DO UPDATE SET state='working',error=''""",
+        if not db.execute(
+            """UPDATE speaker_jobs SET state='working',error=''
+               WHERE clip=? AND state='queued'
+               AND clip NOT IN (SELECT clip FROM clip_deletions)""",
             (clip,),
-        )
+        ).rowcount:
+            return True
     state, error = "done", ""
     try:
         speakers.analyze(store, clip)
@@ -400,18 +438,22 @@ def match(store, clip):
         state, error = "error", "讲话人匹配未完成，请检查本机模型和降噪音频后重试。"
     with store.db() as db:
         db.execute(
-            "UPDATE speaker_jobs SET state=?,error=? WHERE clip=?", (state, error, clip)
+            "UPDATE speaker_jobs SET state=?,error=? WHERE clip=? AND state='working'",
+            (state, error, clip),
         )
+    return True
 
 
-def run_one(store):
+def run_one(store) -> bool:
+    """Handle one explicit review or pending local speaker job."""
     with store.db() as db:
         task = db.execute(
             "SELECT kind,target FROM refinements WHERE state='queued' ORDER BY rowid LIMIT 1"
         ).fetchone()
         if not task:
             pending = db.execute(
-                "SELECT clip FROM speaker_jobs WHERE state='queued' ORDER BY rowid LIMIT 1"
+                """SELECT clip FROM speaker_jobs WHERE state='queued'
+                   AND clip NOT IN (SELECT clip FROM clip_deletions) ORDER BY rowid LIMIT 1"""
             ).fetchone()
         elif not db.execute(
             "UPDATE refinements SET state='working' WHERE kind=? AND target=? AND state='queued'",
@@ -419,9 +461,9 @@ def run_one(store):
         ).rowcount:
             return True
     if not task:
-        if pending:
-            match(store, pending["clip"])
-        return bool(pending)
+        if not pending:
+            return False
+        return match(store, pending["clip"])
     kind, target = task
     state, error, lines = "error", "", []
     try:

@@ -133,7 +133,9 @@ def annotate(db, lines: list[dict]) -> None:
     members.annotate(db, lines)
 
 
-def correct(store, line_id: int, label: str):
+def correct(store, line_id: int, label: str, *, member_id=None):
+    from . import members
+
     if not isinstance(label, str) or any(
         unicodedata.category(c).startswith("C") for c in label
     ):
@@ -148,15 +150,28 @@ def correct(store, line_id: int, label: str):
             (line_id,),
         ).fetchone():
             raise ValueError("找不到这句录音。")
-        if label:
-            from . import members
+        if member_id is not None:
+            profile = members._member(db, member_id)
+            if not profile["enabled"]:
+                from fastapi import HTTPException
 
-            members.corrected(db, line_id, label)
+                raise HTTPException(409, "该成员已停用，请重新选择。")
+            label = profile["name"]
+        if label:
+            members.corrected(db, line_id, label, member_id)
             db.execute(
                 """INSERT INTO speaker_manual VALUES(?,?)
                    ON CONFLICT(line_id) DO UPDATE SET label=excluded.label""",
                 (line_id, label),
             )
+            if member_id is not None:
+                db.execute(
+                    """INSERT INTO manual_members(line_id,member_id) VALUES(?,?)
+                       ON CONFLICT(line_id) DO UPDATE SET member_id=excluded.member_id""",
+                    (line_id, member_id),
+                )
+            elif members._installed(db):
+                db.execute("DELETE FROM manual_members WHERE line_id=?", (line_id,))
         else:
             db.execute("DELETE FROM speaker_manual WHERE line_id=?", (line_id,))
 
@@ -266,10 +281,11 @@ def _extract(python, model, path, lines):
     }
     env.update(OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="2")
     payload = {"model": str(model), "wav": str(path), "lines": lines}
+    packet = json.dumps(payload).encode("ascii") + b"\n"
     try:
         proc = subprocess.run(
             [str(python), "-I", "-B", "-X", "utf8", str(WORKER.resolve())],
-            input=json.dumps(payload).encode("ascii"),
+            input=packet,
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,

@@ -12,7 +12,7 @@ from unittest.mock import Mock
 import pytest
 from fastapi.testclient import TestClient
 
-from app import cloud, compare, devices, jobs, local_asr, main, speakers
+from app import cloud, compare, devices, jobs, local_asr, main, remote_voice, speakers
 from app.store import Store
 
 DAY = "2026-02-28"
@@ -36,7 +36,9 @@ def api(tmp_path, monkeypatch):
     ):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setattr(cloud, "transcribe", Mock(return_value=WORDS))
-    monkeypatch.setattr(local_asr, "available", lambda: True)
+    monkeypatch.setattr(remote_voice, "enabled", lambda: True)
+    monkeypatch.setattr(remote_voice, "ready", lambda: True)
+    monkeypatch.setattr(remote_voice, "configured", lambda: True)
     monkeypatch.setattr(local_asr, "transcribe", Mock(return_value=WORDS))
     monkeypatch.setattr(speakers, "analyze", Mock(return_value=1))
     with TestClient(

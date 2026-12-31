@@ -5,12 +5,16 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>拾音记 · 家庭声音档案</title>
     <link rel="stylesheet" href="/static/diary.css" />
+    <link rel="stylesheet" href="/static/reader.css" />
     <script src="/static/diary.js" defer></script>
+    <script src="/static/records.js" defer></script>
     <script src="/static/recorders.js" defer></script>
     <script src="/static/transcripts.js" defer></script>
     <script src="/static/sentences.js" defer></script>
     <script src="/static/members.js" defer></script>
     <script src="/static/removals.js" defer></script>
+    <script src="/static/timeline.js" defer></script>
+    <script src="/static/reader.js" defer></script>
   </head>
   <body>
     <svg width="0" height="0" class="defs" xmlns="http://www.w3.org/2000/svg">
@@ -81,6 +85,25 @@
       </form>
     </main>
     <div id="workspace" hidden>
+      <div id="reader" hidden>
+        <div class="presentation">
+          <aside id="desk" aria-label="日记导航">
+            <div class="lockup"><span class="logo"><svg aria-hidden="true" viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="3.5"><path d="M5 18v5m6-12v18m6-23v26m6-21v15m6-10v7m6-5v2"/></svg></span>拾音记</div>
+            <div id="dnav"></div>
+            <div id="sideTools"></div>
+          </aside>
+          <div class="shell">
+            <main id="app">
+              <div id="top"></div>
+              <div id="viewport" tabindex="0" aria-label="日记内容">
+                <div id="stream"></div>
+              </div>
+              <nav id="nav" aria-label="主页面"></nav>
+            </main>
+            <aside id="companion" aria-label="当日辅助信息" hidden></aside>
+          </div>
+        </div>
+      </div>
       <header>
         <div class="wrap bar">
           <div class="brand">
@@ -128,20 +151,52 @@
           ><button class="tab" data-tab="cards">每日高光</button
           ><button class="tab" data-tab="stars">当天收藏</button>
           <button id="removed-tab" class="tab" data-tab="removed" hidden>
-            已移除<small id="removed-count" hidden></small>
+            已隐藏<small id="removed-count" hidden></small>
+          </button>
+          <button id="trash-tab" class="tab" data-tab="trash" hidden>
+            回收站<small id="trash-count" hidden></small>
           </button>
         </nav>
+        <form id="record-search" role="search" hidden>
+          <input id="record-query" type="search" aria-label="搜索当天录音" maxlength="100"
+            placeholder="搜索当天的文字、讲话人、录音名或时间" />
+          <button class="primary">搜索</button>
+          <button class="plain" type="button" id="clear-search" hidden>清除</button>
+          <button class="plain identify-button" id="identify-day" type="button" hidden>
+            <svg class="icon"><use href="#people" /></svg>重识别当天讲话人
+          </button>
+        </form>
+        <div id="identify-status" class="identify-status" role="status" hidden></div>
+        <div id="record-pages" hidden></div>
         <section id="stage" aria-live="polite"></section>
         <footer><span id="connection"></span><span id="recap-time">每日 07:00 整理前一天 · 北京时间</span></footer>
       </main>
       <div id="player" hidden>
         <div class="wrap playbar">
-          <div><strong id="now"></strong><small id="now-sub"></small></div>
-          <audio controls preload="none" id="audio"></audio
-          ><button id="stop" aria-label="关闭播放器" class="plain close">×</button>
+          <div>
+            <strong id="now"></strong>
+            <small id="now-sub"></small>
+            <div class="listen-info">
+              <small id="audio-state" role="status"></small>
+              <button id="audio-retry" hidden>重试</button>
+              <a id="audio-download" download hidden>下载 WAV</a>
+            </div>
+          </div>
+          <label id="audio-option" class="quiet-option" title="只增强回听时的轻声，不修改录音" hidden>
+            <input id="audio-enhance" type="checkbox" checked />增强轻声
+          </label>
+          <audio controls controlslist="nodownload" preload="none" id="audio" aria-label="回听录音"></audio>
+          <button id="stop" aria-label="关闭播放器" class="plain close">×</button>
         </div>
       </div>
     </div>
+    <dialog id="reader-panel" aria-labelledby="reader-title">
+      <div class="bar">
+        <h2 id="reader-title"></h2>
+        <button class="plain close" data-close aria-label="关闭">×</button>
+      </div>
+      <div id="reader-options"></div>
+    </dialog>
     <dialog id="upload">
       <form id="upload-form">
         <div class="bar">
@@ -180,7 +235,7 @@
         <h2 id="phones-title">手机录音</h2>
         <button class="close plain" data-close aria-label="关闭">×</button>
       </div>
-      <p>在安卓手机上打开日记，安装录音应用。确保手机能通过当前地址访问这台服务器。</p>
+      <p id="phone-network">在安卓手机上打开日记，安装录音应用。确保手机能通过当前地址访问这台服务器。</p>
       <div class="setup-line">
         <a id="download-apk" class="download" href="/download/android" download>下载安卓应用</a>
         <button class="primary" id="new-pair">生成配对码</button>
@@ -231,9 +286,22 @@
         <div class="preview">
           <div id="speaker-quote"></div>
           <button type="button" id="speaker-listen"></button>
+          <div class="listen-info">
+            <small id="speaker-duration"></small>
+            <small id="speaker-state" role="status"></small>
+            <button type="button" id="speaker-retry" hidden>重试</button>
+            <label id="speaker-option" class="quiet-option" hidden>
+              <input id="speaker-enhance" type="checkbox" checked />增强轻声
+            </label>
+          </div>
           <audio id="speaker-audio" preload="none"></audio>
         </div>
-        <label for="speaker-name">这句话是谁说的？</label>
+        <section id="speaker-family" hidden>
+          <strong>家庭成员</strong>
+          <div id="speaker-members"></div>
+          <small>仅更正这一句，不会自动登记为样本。</small>
+        </section>
+        <label for="speaker-name">会话编号或其他称呼</label>
         <div id="speaker-options"></div>
         <input id="speaker-name" maxlength="16" required autocomplete="off" placeholder="选择讲话人，或输入称呼" />
         <p>保存更正只改这一句，不会登记声音样本。</p>
@@ -257,7 +325,15 @@
           <small id="line-duration"></small>
         </div>
         <small id="line-range"></small>
-        <audio id="line-audio" controls preload="none" aria-label="只试听这一句"></audio>
+        <audio id="line-audio" controls controlslist="nodownload" preload="none" aria-label="只试听这一句"></audio>
+        <div class="listen-info">
+          <small id="line-state" role="status"></small>
+          <button id="line-retry" hidden>重试</button>
+          <a id="line-download" download hidden>下载 WAV</a>
+          <label id="line-option" class="quiet-option" hidden>
+            <input id="line-enhance" type="checkbox" checked />增强轻声
+          </label>
+        </div>
       </div>
       <div class="bar line-field">
         <label for="line-text">正文</label>
@@ -286,6 +362,8 @@
         </section>
       </div>
       <div class="line-buttons">
+        <button id="mark-line" type="button" hidden>标记这句话</button>
+        <button id="file-line" type="button" hidden>所属录音</button>
         <button id="request-line"></button>
         <button id="register-sample">
           <svg class="icon"><use href="#people" /></svg>登记声音样本
@@ -294,7 +372,7 @@
       <small id="line-status" role="status"></small>
       <div class="dialog-actions editor-footer">
         <button id="delete-line" class="delete-item" hidden>
-          <svg class="icon"><use href="#trash" /></svg>删除这句
+          隐藏这句
         </button>
         <button id="cancel-line" class="plain">取消</button>
         <button id="save-line" class="primary">保存正文</button>
@@ -326,6 +404,16 @@
         <button class="close plain" data-close aria-label="关闭">×</button>
       </div>
       <small id="family-info"></small>
+      <div id="family-actions" hidden>
+        <button type="button" id="identify-selected" class="plain identify-button">重识别当天</button>
+        <button type="button" id="identify-all" class="identify-button">重识别全部日期</button>
+      </div>
+      <section id="family-progress" class="preview" aria-live="polite" hidden>
+        <strong id="family-stage"></strong>
+        <progress id="family-meter" aria-label="历史录音补匹配进度" hidden></progress>
+        <small id="family-counts"></small>
+        <small id="family-skipped"></small>
+      </section>
       <div class="preview" id="enroll-preview" hidden>
         <strong id="enroll-range"></strong>
         <div id="enroll-quote"></div>
@@ -336,6 +424,7 @@
         <label for="member-name">新增家庭成员</label>
         <div class="name-row">
           <input required id="member-name" maxlength="16" placeholder="成员称呼，如奶奶" autocomplete="off" />
+          <select id="member-role" aria-label="家庭角色"></select>
           <button type="submit">新增</button>
         </div>
       </form>
@@ -345,17 +434,16 @@
         <select required id="member-select"></select>
         <label class="consent-check">
           <input type="checkbox" required id="member-consent" />
-          <span>我确认本句只有该成员清晰发言，已征得本人同意，在本机保存声音特征并用于后续录音匹配。</span>
+          <span>我确认本句只有该成员清晰发言，已征得本人同意，在本机保存声音特征并用于匹配历史和今后的录音。</span>
         </label>
-        <small>样本仅用于本机匹配。至少需要两句不同的有效样本，建议从不同录音中挑选 3–5 句。</small>
+        <small>成员启用且有 2 句独立有效样本后，会重新核对历史发言和已有自动匹配。建议从不同录音中挑选 3–5 句。</small>
         <div class="dialog-actions">
           <button class="plain" type="button" data-close>取消</button>
           <button class="primary" id="submit-sample" type="submit" disabled>确认加入样本</button>
         </div>
       </form>
       <small id="family-help"
-        >在「录音与文字」里，找到清晰的单人发言，点讲话人再选「登记为声音样本」。每位成员至少需要两句不同的有效样本，建议从不同录音中挑选
-        3–5 句。</small
+        >在「录音与文字」里点讲话人可直接选家庭成员。单独登记至少两句有效样本后，样本变化会自动重识别。手动更正始终保留。家庭角色用于整理高光，不会根据称呼自动推断。</small
       >
     </dialog>
     <dialog id="remove-panel" aria-labelledby="remove-title" aria-describedby="remove-scope remove-note">
@@ -368,10 +456,8 @@
         <small id="remove-range"></small>
       </div>
       <p id="remove-scope"></p>
-      <p id="remove-note">
-        录音文件、已有高光、收藏、声音样本和已保存的编辑都会保留。以后整理高光时将跳过已移除的内容，可在当天的「已移除」中恢复。
-      </p>
-      <p id="remove-unsaved" class="warning-box" hidden>确认删除会放弃这句话尚未保存的修改。</p>
+      <p id="remove-note"></p>
+      <p id="remove-unsaved" class="warning-box" hidden>确认隐藏会放弃这句话尚未保存的修改。</p>
       <p id="remove-error" class="warn" role="alert" hidden></p>
       <div class="dialog-actions">
         <button class="plain" data-close>取消</button>

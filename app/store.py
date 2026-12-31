@@ -70,6 +70,7 @@ def schema():
         + speakers.SCHEMA
         + members.SCHEMA
         + diary_ext.SCHEMA
+        + members.IDENTITY_SCHEMA
     )
 
 

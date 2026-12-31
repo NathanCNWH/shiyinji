@@ -8,7 +8,7 @@ from unittest.mock import Mock
 import pytest
 from fastapi.testclient import TestClient
 
-from app import audio, cloud, jobs, local_asr, main, speakers
+from app import audio, cloud, jobs, local_asr, main, remote_voice, speakers
 from app.store import TZ
 
 ACCESS = "test-only-diary-key"
@@ -67,7 +67,10 @@ def client(tmp_path, monkeypatch):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(audio, "duration_ms", lambda _: 30000)
     monkeypatch.setattr(audio, "process", Mock(side_effect=fake_process))
-    monkeypatch.setattr(local_asr, "available", Mock(return_value=True))
+    monkeypatch.setattr(remote_voice, "enabled", Mock(return_value=True))
+    monkeypatch.setattr(remote_voice, "ready", lambda: True)
+    monkeypatch.setattr(remote_voice, "configured", remote_voice.enabled)
+    monkeypatch.setattr(local_asr, "available", lambda: False)
     monkeypatch.setattr(local_asr, "transcribe", Mock(return_value=LINES))
     monkeypatch.setattr(cloud, "transcribe", Mock(return_value=LINES))
     monkeypatch.setattr(speakers, "analyze", Mock(return_value=2))
@@ -181,9 +184,9 @@ def test_silence_uses_no_cloud(api):
     cloud.pick.assert_not_called()
 
 
-def test_missing_local_model_still_keeps_playback_no_cloud_fallback(api):
+def test_missing_relay_config_still_keeps_playback_no_cloud_fallback(api):
     configure(api, ASR)
-    local_asr.available.return_value = False
+    remote_voice.enabled.return_value = False
     rid = upload(api).json()["id"]
     advance(api)
     state = read(api)
@@ -195,7 +198,7 @@ def test_missing_local_model_still_keeps_playback_no_cloud_fallback(api):
         assert stream.status_code == 206 and stream.content == b"RIFF"
     assert organize(api)["daily"]["state"] == "pending"
     cloud.transcribe.assert_not_called()
-    local_asr.available.return_value = True
+    remote_voice.enabled.return_value = True
     assert api.post(f"/api/retry/{rid}").status_code == 200
     assert api.post(f"/api/retry/{rid}").status_code == 409
     advance(api)
@@ -308,19 +311,23 @@ def test_midnight_and_scheduled_run_use_china_time_and_no_duplicate_job(
 
 
 def test_no_words_on_final_retry_clear_pending_day(api):
-    local_asr.available.return_value = False
+    remote_voice.enabled.return_value = False
     rid = upload(api).json()["id"]
     advance(api)
     assert organize(api)["daily"]["state"] == "pending"
     configure(api, ASR | CHAT)
-    local_asr.available.return_value = True
+    remote_voice.enabled.return_value = True
     local_asr.transcribe.return_value = []
     assert api.post(f"/api/retry/{rid}").is_success
     advance(api)
     jobs.enqueue_due(api.app.state.store)
     jobs.run_one(api.app.state.store)
     state = read(api)
-    assert state["clips"][0]["done"] and state["lines"] == []
+    assert not state["clips"] and not state["lines"]
+    with api.app.state.store.db() as db:
+        assert db.execute("SELECT done FROM clips").fetchone()[0]
+        assert db.execute("SELECT state FROM recordings").fetchone()[0] == "silent"
+    assert upload(api).json()["duplicate"]
     assert state["daily"].get("state") not in {"pending", "partial", "working"}
     cloud.pick.assert_not_called()
 

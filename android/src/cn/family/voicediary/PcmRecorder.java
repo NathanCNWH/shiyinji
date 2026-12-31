@@ -18,6 +18,11 @@ final class PcmRecorder {
     private static final int TAIL = RATE * 8;
     private static final int SPLIT = RATE * 180;
 
+    interface SpeechDetector extends AutoCloseable {
+        boolean isSpeech(short[] frame, int count);
+        void close();
+    }
+
     interface Sink {
         void ready(File file, long startMs);
     }
@@ -25,6 +30,7 @@ final class PcmRecorder {
     private final File dir;
     private final long epochMs;
     private final Sink sink;
+    private final SpeechDetector detector;
     private final short[] history;
     private final short[] frame = new short[FRAME];
     private final byte[] bytes = new byte[32768];
@@ -36,14 +42,19 @@ final class PcmRecorder {
     private int hitBits, bucket;
 
     PcmRecorder(File dir, boolean continuous, long epochMs, Sink sink) throws IOException {
+        this(dir, continuous, epochMs, sink, null);
+    }
+
+    PcmRecorder(File dir, boolean continuous, long epochMs, Sink sink, SpeechDetector detector) throws IOException {
         if (!dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory()) {
             throw new IOException("无法创建录音缓存目录");
         }
         this.dir = dir;
         this.epochMs = epochMs;
         this.sink = sink;
+        this.detector = detector;
         // Keep the five decision frames as well as the five seconds before them.
-        history = continuous ? new short[PRE + 5 * FRAME] : null;
+        history = continuous ? new short[PRE + (detector == null ? 5 : 10) * FRAME] : null;
     }
 
     boolean writing() {
@@ -102,10 +113,12 @@ final class PcmRecorder {
             if (!writing()) open(position);
             write(frame, 0, count);
         } else {
-            boolean loud = hot(rms);
-            hitBits = ((hitBits << 1) | (loud ? 1 : 0)) & 31;
-            // Require 3 of the last 5 frames to reject isolated bumps.
-            boolean active = loud && Integer.bitCount(hitBits) >= 3;
+            boolean loud = detector == null ? hot(rms) : detector.isSpeech(frame, count);
+            int window = detector == null ? 31 : 1023;
+            hitBits = ((hitBits << 1) | (loud ? 1 : 0)) & window;
+            // WebRTC occasionally labels its first noise frames as speech. Six of ten
+            // rejects that startup transient; its hangover still preserves brief speech.
+            boolean active = loud && Integer.bitCount(hitBits) >= (detector == null ? 3 : 6);
             if (active) lastSound = position + count;
             if (!writing()) {
                 remember(count);
@@ -189,6 +202,7 @@ final class PcmRecorder {
                 if (writing()) publish();
             }
         } finally {
+            if (detector != null) detector.close();
             try {
                 if (writer != null) writer.close();
             } finally {

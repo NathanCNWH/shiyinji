@@ -1,15 +1,46 @@
-# 可选的文字模型转发
+# 可选的私网转发器
 
-当日记服务无法直达文字模型时，可以单独运行受限转发器。能直接访问模型的部署可跳过此目录。
+默认安装会在日记服务器上离线初转。能直接访问文字服务时也无需转发。只有希望由另一台电脑代理文字请求或代发语音窗口时，才需要以下步骤。
 
-只接受一个配置好的 Tailscale 对端。接口为 `GET /health` 和 `POST /v1/chat/completions`。后者仅允许配置的模型及日记需要的消息格式。转发器不处理录音文件。
+## 文字转发
 
-在 Windows 运行时，用项目根目录下的虚拟环境安装主项目依赖。`Start-DiaryRelay.ps1` 从 Git 忽略的 `private/qwen-relay/` 中读取三个本地文件。
+1. 在运行转发器的 Windows 电脑上准备本仓库及主项目的 `.venv`，安装根目录 `requirements.txt`。确保日记服务器和转发器能通过 Tailscale 互访。
+2. 在仓库根目录创建受保护的 `private/qwen-relay/`，只给运行账户读取权限。将以下字段保存在该目录的 `settings.json` 中。
 
-| 文件 | 用途 |
+| 字段 | 设置 |
 |---|---|
-| `settings.json` | 对象字段为 bind、port、peer、origin 和 model。分别指定监听的 Tailscale IPv4、端口、唯一允许的对端 IPv4、上游兼容接口地址和模型 ID。 |
-| `upstream.dpapi` | 上游服务凭据，使用实际运行账户的 Windows 数据保护功能保存。 |
-| `relay.dpapi` | 供日记访问转发器的独立随机令牌，至少 32 个字符。 |
+| `bind` | 转发器的 Tailscale IPv4，属于 `100.64.0.0/10` |
+| `peer` | 唯一允许调用的日记服务器 IPv4，以转发器实际看到的来源地址为准 |
+| `port` | 整数端口，启用语音转发时使用 `18778` |
+| `origin` | 上游聊天接口的基础地址，建议使用 HTTPS。转发器会追加 `/chat/completions` |
+| `model` | 与日记文字设置一致的模型 ID |
+| `asr_origin` | 仅语音转发需要，未使用时省略此字段 |
 
-使用同一 Windows 账户在本地通过 `Read-Host -AsSecureString` 和 `ConvertFrom-SecureString` 分别生成两个受保护的值，切勿复用。上游应使用 HTTPS。服务端配置文字模型时使用转发地址、相同模型 ID 和专用的转发令牌。不要在命令行、工单或截图中粘贴实际凭据，也不要公开转发端口。
+3. 在同一 Windows 账户下使用 `Read-Host -AsSecureString` 和 `ConvertFrom-SecureString` 分别保存上游文字服务凭据 `upstream.dpapi` 与供日记调用的独立随机令牌 `relay.dpapi`。后者应至少 32 个字符。例如在该目录中运行下列命令，按提示分别输入两项值。
+
+```powershell
+Read-Host '文字上游密钥' -AsSecureString | ConvertFrom-SecureString | Set-Content -Encoding ascii upstream.dpapi
+Read-Host '文字转发令牌' -AsSecureString | ConvertFrom-SecureString | Set-Content -Encoding ascii relay.dpapi
+```
+
+4. 从仓库根目录运行 `pwsh -File ./tools/Start-DiaryRelay.ps1`。日记服务的主用文字地址填 `http://<转发器的 Tailscale IPv4>:18778/v1`，令牌使用 `relay.dpapi` 对应的原始值，按实际监听端口调整。
+
+转发器只接受指定的对端。`GET /health` 用于检查转发进程。`POST /v1/chat/completions` 限制模型、请求格式和访问令牌。请勿将转发端口映射到公网。
+
+## 可选语音转发
+
+语音模式是在上述转发器上增加一个独立入口。它需要自备兼容的语音服务器。启用前请确认录音涉及人员的授权范围，以及语音服务的保存和日志策略。
+
+### 转发器一侧
+
+- 在 `settings.json` 中补充 `asr_origin`，格式为 `https://<语音服务器 IPv4>:<端口>/v1`，使用证书覆盖的 IPv4 地址和明确端口。将对应的受信任 CA 证书保存为 `asr-ca.pem`。不要放入私钥。
+- 参照上面的交互式命令，再创建 `asr-upstream.dpapi` 和 `asr-access.dpapi`。前者保存上游语音服务密钥。后者保存日记访问语音转发的专用随机令牌，使用 43 至 128 个英文字母、数字、下划线或连字符，与文字转发令牌分开。重启转发器。
+- 上游须支持 `POST /v1/audio/transcriptions` 和 Bearer 鉴权，接受 multipart 字段 `file`、`language=zh` 和 `model=stt-qwen3-asr-600m-int8`，返回带字符串 `text` 的 JSON 对象。单次语音为不超过 18 秒的 16 kHz、16 位、单声道 PCM WAV。
+
+### 日记服务器一侧
+
+在受保护的私有目录保存一个 JSON 文件。`host` 填转发器的 Tailscale IPv4，`port` 填整数 `18778`，`token` 填 `asr-access.dpapi` 对应的原始值。将环境变量 `DIARY_VOICE_CONFIG` 指向此文件的绝对路径。容器部署时，先将文件以只读方式挂载到日记容器，再设置容器内路径。不要把文件放进镜像或网页静态目录。
+
+重启日记服务后，`/api/health` 的 `voice_route` 应为 `relay`。转发器的 `/v1/audio/health` 只检查转发入口与鉴权，最终请用一小段合成语音核对实际转写。并发窗口数通过 `DIARY_ASR_CONCURRENCY` 设置，默认 20，范围 1 至 20，建议按语音服务容量调整。配置损坏或转发不可达时会保留任务，不会切换到其他模型。模型超时、格式错误或上传重试仍失败时，请查看录音错误提示并手动重试。
+
+要恢复离线方式，请先安装[本地模型](../docs/local-asr.md)，移除 `DIARY_VOICE_CONFIG` 后重启日记服务。请勿把配置文件、令牌、录音和上游凭据放入仓库、命令行、截图或日志。
