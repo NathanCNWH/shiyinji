@@ -23,17 +23,38 @@ def _ranges(segments, duration):
     return intervals
 
 
-def _overlaps(intervals):
+# FileTrans can include the same 80 ms at the end and start of two turns.
+# Never use their common samples for either voiceprint.
+_EDGE_MS = 80
+
+
+def _voice_windows(intervals):
+    windows = [(a, b) for a, b, _ in intervals]
     mixed = set()
     ordered = sorted(range(len(intervals)), key=lambda i: intervals[i][0])
     for pos, i in enumerate(ordered):
-        _, end, label = intervals[i]
-        for j in ordered[pos + 1 :]:
-            if intervals[j][0] >= end:
+        a, b, label = intervals[i]
+        for idx in range(pos + 1, len(ordered)):
+            j = ordered[idx]
+            c, d, other = intervals[j]
+            if c >= b:
                 break
-            if label is None or label != intervals[j][2]:
+            if label is not None and label == other:
+                continue
+            shared = b - c
+            if (
+                label is not None
+                and other is not None
+                and idx == pos + 1
+                and a < c < b < d
+                and shared <= _EDGE_MS
+                and min(b - a, d - c) >= 4 * shared
+            ):
+                windows[i] = (windows[i][0], min(windows[i][1], c))
+                windows[j] = (max(windows[j][0], b), windows[j][1])
+            else:
                 mixed.update((i, j))
-    return mixed
+    return windows, mixed
 
 
 def prepare(path, segments):
@@ -46,10 +67,10 @@ def prepare(path, segments):
     except (wave.Error, OSError, EOFError):
         raise ValueError("无法读取高光音频。") from None
     intervals = _ranges(segments, duration)
-    mixed = _overlaps(intervals)
+    usable, mixed = _voice_windows(intervals)
     windows = [
         (i, a, b)
-        for i, (a, b, _) in enumerate(intervals)
+        for i, (a, b) in enumerate(usable)
         if i not in mixed and members.MIN_VOICE_MS <= b - a <= 30000
     ]
     if not windows:
@@ -89,11 +110,11 @@ def _sources(db, h):
     return spans, by_clip, cursor
 
 
-def _project(spans, by_clip, intervals):
+def _project(spans, by_clip, intervals, usable):
     # Figure out which old line, if any, can be an unambiguous source.
     # One old mixed line can cover several new cloud speakers.
     mapped, touched = [], defaultdict(list)
-    for a, b, local in intervals:
+    for (a, b, local), (clean_a, clean_b) in zip(intervals, usable, strict=True):
         pieces, hits = [], []
         for lo, hi, start, cid in spans:
             if lo >= b or hi <= a:
@@ -101,13 +122,17 @@ def _project(spans, by_clip, intervals):
             left = start + max(lo, a) - lo
             right = start + min(hi, b) - lo
             pieces.append((left, right, cid))
+            # Match manual labels against exclusive audio only, while playback
+            # and navigation retain the original wall-clock extent.
+            left = max(left, start + clean_a - lo)
+            right = min(right, start + clean_b - lo)
             for row in by_clip[cid]:
                 shared = min(row["end_ms"], right) - max(row["start_ms"], left)
                 if shared > 0:
                     hits.append((shared, row))
                     touched[row["id"]].append(local)
         mapped.append((pieces, hits))
-    for (a, b, _), (pieces, hits) in zip(intervals, mapped, strict=True):
+    for (a, b), (pieces, hits) in zip(usable, mapped, strict=True):
         line = {"clip": pieces[0][2], "start_ms": pieces[0][0], "end_ms": pieces[-1][1]}
         identities = set()
         for shared, row in hits:
@@ -197,9 +222,9 @@ def _assign(lines, eligible, anchors):
                 only = next(iter(candidates))
                 if len(persons[only]) != 1 or only not in eligible:
                     mid = None
-                elif (
-                    not line.get("multiple")
-                    and line["audio_end_ms"] - line["audio_start_ms"]
+                elif not line.get("multiple") and (
+                    line.get("short_voice")
+                    or line["audio_end_ms"] - line["audio_start_ms"]
                     < members.MIN_VOICE_MS
                 ):
                     mid = only
@@ -210,15 +235,17 @@ def resolve(db, h, segments, features):
     """Return serializable evidence, never a name, vector or sample registration."""
     spans, by_clip, duration = _sources(db, h)
     intervals = _ranges(segments, duration)
-    overlaps = _overlaps(intervals)
+    usable, overlaps = _voice_windows(intervals)
     profiles = members.profiles(db)
     eligible = {mid for mid, samples in profiles.items() if len(samples) >= 2}
     result = []
-    for i, line in enumerate(_project(spans, by_clip, intervals)):
+    for i, line in enumerate(_project(spans, by_clip, intervals, usable)):
         a, b, local = intervals[i]
         line.update(
             text=segments[i]["text"], audio_start_ms=a, audio_end_ms=b, local=local
         )
+        if usable[i] != (a, b) and usable[i][1] - usable[i][0] < members.MIN_VOICE_MS:
+            line["short_voice"] = True
         if i in overlaps:
             line["multiple"] = True
             line.pop("id", None)

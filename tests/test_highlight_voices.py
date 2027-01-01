@@ -253,3 +253,82 @@ def test_extract_once_on_exported_wav_skips_short_and_overlapping(
     monkeypatch.setattr(speakers, "available", lambda: False)
     with pytest.raises(ValueError):
         voices.prepare(path, parts)
+
+
+def test_short_turn_edge_is_never_sampled_and_does_not_move_playback(
+    db, monkeypatch, tmp_path
+):
+    path = tmp_path / "edge.wav"
+    with wave.open(str(path), "wb") as out:
+        out.setparams((1, 2, 16000, 0, "NONE", ""))
+        out.writeframes(bytes(11000 * 32))
+    parts = [sentence(2640, 4480), sentence(4400, 7600, 2), sentence(7520, 10000)]
+    monkeypatch.setattr(speakers, "available", lambda: True)
+    monkeypatch.setattr(speakers, "_files", lambda: ("py", "model"))
+    spy = Mock(return_value={1: (2900, vector(2)), 2: (2120, vector(1))})
+    monkeypatch.setattr(speakers, "_extract", spy)
+    features = voices.prepare(path, parts)
+    spy.assert_called_once_with(
+        "py", "model", path, [(1, 4480, 7520), (2, 7600, 10000)]
+    )
+    # The first usable window is now too short. Only a corroborating turn
+    # with the same label can supply its identity.
+    before = voices.resolve(db, HIGHLIGHT, parts, {})
+    assert names(db, before) == ["讲话人 1", "讲话人 2", "讲话人 1"]
+    saved = voices.resolve(db, HIGHLIGHT, parts, features)
+    assert names(db, saved) == ["测试甲", "测试乙", "测试甲"]
+    assert [(x["audio_start_ms"], x["audio_end_ms"]) for x in saved] == [
+        (2640, 4480),
+        (4400, 7600),
+        (7520, 10000),
+    ]
+    assert all("short_voice" not in x for x in voices.display(db, saved))
+
+
+@pytest.mark.parametrize(
+    "ranges",
+    [
+        [(0, 2100, 1), (2019, 4000, 2)],
+        [(0, 2100, 1), (2020, 4000, None)],
+        [(0, 2100, 1), (2020, 2100, 2)],
+        [(0, 2100, 1), (2020, 2260, 2)],
+        [(0, 2100, 1), (2020, 2080, 2)],
+    ],
+)
+def test_true_overlap_and_ambiguous_edges_stay_mixed(ranges):
+    _, mixed = voices._voice_windows(ranges)
+    assert mixed == {0, 1}
+
+
+def test_tiny_edge_does_not_steal_the_other_manual_identity(db):
+    db.execute("UPDATE lines SET start_ms=3800 WHERE id=11")
+    db.execute("INSERT INTO speaker_manual VALUES(10,'手工甲'),(11,'手工乙')")
+    parts = [sentence(500, 2840), sentence(2760, 3600, 2)]
+    saved = identify(db, parts, [])
+    assert names(db, saved) == ["手工甲", "手工乙"]
+    assert [(x["start_ms"], x["end_ms"]) for x in saved] == [(1500, 3840), (3760, 4600)]
+
+
+def test_tiny_edge_limits_and_same_label():
+    assert voices._voice_windows([(0, 320, 1), (240, 560, 2)]) == (
+        [(0, 240), (320, 560)],
+        set(),
+    )
+    assert voices._voice_windows([(0, 319, 1), (239, 559, 2)])[1] == {0, 1}
+    assert voices._voice_windows([(0, 2000, 1), (1999, 3999, 2)]) == (
+        [(0, 1999), (2000, 3999)],
+        set(),
+    )
+    assert voices._voice_windows([(0, 2000, 1), (2000, 4000, 2)]) == (
+        [(0, 2000), (2000, 4000)],
+        set(),
+    )
+    assert voices._voice_windows([(0, 2000, 1), (1940, 4000, 1)]) == (
+        [(0, 2000), (1940, 4000)],
+        set(),
+    )
+    assert voices._voice_windows([(0, 2000, 1), (300, 600, 2), (1940, 4000, 3)])[1] == {
+        0,
+        1,
+        2,
+    }
