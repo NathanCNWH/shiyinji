@@ -225,6 +225,133 @@ test("refined playback uses the highlight offset and never substitutes speaker n
   assert.match(u.stage.innerHTML, /选中的一小段/);
 });
 
+function stitchedStory() {
+  const fixture = page();
+  const { day, high } = fixture;
+  day.auto_highlight_asr = true;
+  Object.assign(high, {
+    day: day.day, clip: "c1", first_line: 5, end_ms: at + 105000, duration_ms: 7000,
+    sources: [
+      { clip: "c1", first_line: 5, start_ms: at + 8000, end_ms: at + 10000 },
+      { clip: "c2", first_line: 8, start_ms: at + 100000, end_ms: at + 105000 },
+    ],
+    original_dialogue: [
+      { id: 8, clip: "c2", start_ms: at + 100100, end_ms: at + 102100, speaker: "旧编号", text: "原话合句" },
+    ],
+    dialogue: [
+      { id: 8, clip: "c2", start_ms: at + 100100, end_ms: at + 101100, speaker: "讲话人 2", text: "要拼吗？",
+        audio_start_ms: 2100, audio_end_ms: 3100 },
+      { id: 8, clip: "c2", start_ms: at + 101100, end_ms: at + 102100, speaker: "小<花>", member_role: "孩子", text: "要<拼>。",
+        audio_start_ms: 3100, audio_end_ms: 4100 },
+      { start_ms: at + 103000, end_ms: at + 104000, speaker: "待确认", text: "嗯。",
+        audio_start_ms: 5000, audio_end_ms: 6000 },
+    ],
+  });
+  high.refine = { state: "done", enhanced: true, match_state: "done", lines: high.dialogue };
+  return fixture;
+}
+
+test("enhanced highlights default to named turns and use stitched audio offsets without extra padding", async () => {
+  const { u, js, high, calls } = stitchedStory();
+  const card = js('tab="cards";cards()');
+  assert.match(card, /千问 3.1 自动精转已启用/);
+  assert.match(card, /讲话人 2/);
+  assert.match(card, /小&lt;花&gt;/);
+  assert.match(card, /要&lt;拼&gt;。/);
+  assert.doesNotMatch(card, /选中的一小段|小<花>|data-refine=/);
+  await js('play({dataset:{mode:"highlight",play:"h1",line:"cloud-1"}})');
+  assert.equal(u.audio.src, "/api/audio/h1/highlight");
+  assert.equal(u.audio.currentTime, 3.1);
+  assert.equal(js("endAt"), 4.1);
+  u.audio.currentTime = 4.1;
+  u.audio.ontimeupdate();
+  assert.equal(u.audio.paused, true);
+  await js('transcriptAction({dataset:{item:"h1",draft:"initial"}})');
+  assert.match(u.stage.innerHTML, /选中的一小段/);
+  assert.doesNotMatch(u.stage.innerHTML, /小&lt;花&gt;/);
+  await js('transcriptAction({dataset:{item:"h1",draft:"cloud"}})');
+  assert.match(u.stage.innerHTML, /小&lt;花&gt;/);
+  high.refine.lines[2].audio_end_ms = 9000;
+  assert.match(js("cards()"), /data-line="cloud-2" disabled/);
+  await js('play({dataset:{mode:"highlight",play:"h1",line:"cloud-2"}})');
+  assert.equal(u.audio.currentTime, 4.1);
+  assert.deepEqual(calls, []);
+});
+
+test("reader keeps distinct same-source highlights and independent original links", async () => {
+  const { u, day, high, js, ctx, calls } = stitchedStory();
+  const flags = [false, false, false];
+  const rows = flags.map((_, i) => ({
+    dataset: { spoken: String(i) },
+    classList: { toggle(name, value) { if (name === "sounding") flags[i] = value; } },
+  }));
+  const preview = { innerHTML: "" };
+  const story = { querySelector: () => null, querySelectorAll: () => rows };
+  ctx.document.getElementById = id => id === "moment-h1" ? story : id === "dialogue-h1" ? preview : u[id];
+  ctx.window = { matchMedia: () => ({ matches: true, addEventListener() {} }) };
+  ctx.document.body.classList = { add() {}, toggle() {} };
+  u.reader.style = { setProperty() {} };
+  u.viewport.setAttribute = () => {};
+  day.reader = day.paged = true;
+  js('reader.enable();tab="cards";reader.render(false)');
+  assert.match(u.stream.innerHTML, /data-spoken="0"/);
+  assert.match(u.stream.innerHTML, /data-spoken="1"/);
+  assert.equal((u.stream.innerHTML.match(/data-do="source" data-id="8"/g) || []).length, 2);
+  assert.match(u.stream.innerHTML, /data-do="source" data-id="5"/);
+  assert.doesNotMatch(u.stream.innerHTML, /data-id="undefined"|原话合句/);
+  await js('play({dataset:{mode:"highlight",play:"h1"}})');
+  u.audio.currentTime = 2.2;
+  js("reader.syncPlayback()");
+  assert.deepEqual(flags, [true, false, false]);
+  u.audio.currentTime = 3.1;
+  js("reader.syncPlayback()");
+  assert.deepEqual(flags, [false, true, false]);
+  const button = {dataset: {draft:"initial",item:high.id}};
+  u.reader.onclick({target: {closest: () => button}, stopPropagation() {}});
+  assert.match(preview.innerHTML, /原话合句/);
+  assert.doesNotMatch(preview.innerHTML, /要&lt;拼&gt;/);
+  assert.deepEqual(flags, [true, false, false]);
+  assert.deepEqual(calls, []);
+});
+
+test("automatic precision notices, protected audio and local-only voice retry", async () => {
+  const { day, js, high, ctx, calls, u } = stitchedStory();
+  assert.match(js("recordingNotice()"), /自动发送给阿里云百炼.*计费/);
+  day.cloud_asr = false;
+  assert.match(js("highlightMode()"), /待配置/);
+  day.auto_highlight_asr = false;
+  assert.match(js("recordingNotice()"), /未启用/);
+  day.cloud_asr = true;
+  for (const state of ["queued","working"]) {
+    high.refine = {state};
+    assert.equal(js("transcriptBusy(data)"), true);
+    assert.doesNotMatch(js("highlightCard(data.highlights[0])"), /data-refine=/);
+  }
+  high.refine = {state:"blocked", error:"保护<说明>"};
+  assert.match(js("highlightCard(data.highlights[0])"), /保护&lt;说明&gt;/);
+  assert.doesNotMatch(js("highlightCard(data.highlights[0])"), /data-refine=|data-rematch-highlight=/);
+  await js('transcriptAction({dataset:{kind:"highlight",refine:"h1"}})');
+  assert.equal(u["refine-panel"].open, false);
+  high.refine = {state:"error",error:"未完成"};
+  assert.match(js("highlightCard(data.highlights[0])"), /核对调用记录/);
+  assert.deepEqual(calls, []);
+  day.auto_highlight_asr = true;
+  high.refine = {state:"working",match_state:"pending"};
+  assert.equal(js("transcriptBusy(data)"), true);
+  assert.match(js("highlightCard(data.highlights[0])"), /正在本地匹配讲话人/);
+  high.refine = {state:"done",match_state:"error",lines:[],text:"精转原句"};
+  const failed = js("highlightCard(data.highlights[0])");
+  assert.match(failed, /精转原句/);
+  assert.match(failed, /仅重试本地声纹匹配/);
+  assert.doesNotMatch(failed, /data-refine=/);
+  const retry = 'transcriptAction({dataset:{rematchHighlight:"h1"}})';
+  await js(retry);
+  assert.deepEqual(calls, []);
+  ctx.confirm = () => true;
+  await Promise.all([js(retry), js(retry)]);
+  assert.deepEqual(calls, [["/api/highlight/h1/rematch", { confirm: true }]]);
+});
+
 test("session continuity, one-line edits, undo and local rematch", async () => {
   const { js, day, clip, line, u, calls } = page();
   day.clips.push({ ...clip, id: "c2" });
@@ -1349,6 +1476,28 @@ test("reading, filtering, and jumping reuse one day's highlight metadata. No aud
   assert.equal(calls.length,4);
   assert.ok(calls[3].startsWith("/api/day?"));
   assert.ok(!calls.some(p=>p.includes("/audio/")));
+});
+
+test("reader refreshes in-flight highlight matching without initiating another transcription", async () => {
+  const {js,ctx,day,high}=stitchedStory();
+  const calls=[];
+  day.highlight_count=1;
+  day.filters={};
+  day.revision="stable";
+  high.refine={state:"working",match_state:"pending"};
+  ctx.fetch=async(path,opts)=>{
+    assert.equal(opts.method,undefined);
+    calls.push(path);
+    const value=path.startsWith("/api/timeline?")
+      ? {...day,lines:[],highlights:[],total:0,offset:0}
+      : {...day,highlights:[{...high,refine:{state:"done",match_state:"done",enhanced:true,lines:high.dialogue}}]};
+    return {ok:true,json:async()=>value};
+  };
+  const fresh=await js('reader.fetchPage(data.day,"clips",{q:"积木"},true)');
+  assert.equal(calls.length,2);
+  assert.ok(calls[1].startsWith("/api/day?"));
+  assert.equal(fresh.highlights[0].refine.match_state,"done");
+  assert.ok(!calls.some(path=>path.includes("/audio/") || path.includes("/refine/")));
 });
 
 test("offline privacy notice does not claim forwarding", () => {

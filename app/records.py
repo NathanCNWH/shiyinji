@@ -7,7 +7,7 @@ from datetime import date, datetime
 
 from fastapi import HTTPException, Query
 
-from . import diary_ext, local_asr, member_backfill, rerun, retention, review, speakers
+from . import diary_ext, highlight_asr, local_asr, member_backfill, rerun, retention, review, speakers
 from .store import TZ, bounds, now, providers
 
 _VISIBLE = """
@@ -73,13 +73,17 @@ def _status(db, day):
            FROM speaker_jobs j JOIN clips c ON j.clip=c.id
            WHERE c.end_ms>? AND c.start_ms<? GROUP BY j.state
            UNION ALL SELECT 'review',state,COUNT(*),0 FROM refinements
-           WHERE state IN ('queued','working') GROUP BY state
+           WHERE state IN ('queued','working','auto_queued','local_queued','local_working') GROUP BY state
            ORDER BY 1,2""",
             (lo, hi, lo, hi, lo, hi),
         )
     )
     voice = local_asr.status()
-    busy = daily.get("state") in _ACTIVE or any(x[1] in _ACTIVE for x in activity)
+    busy = daily.get("state") in _ACTIVE or any(
+        x[1] in _ACTIVE or (
+            highlight_asr.enabled() and x[1] in (highlight_asr.AUTO, highlight_asr.LOCAL, highlight_asr.MATCHING)
+        ) for x in activity
+    )
     counters = db.execute(
         """SELECT
            (SELECT COUNT(*) FROM clips WHERE end_ms>? AND start_ms<? AND done=1),
@@ -121,6 +125,7 @@ def _status(db, day):
         "daily": daily,
         "busy": busy,
         "backfill": backfill,
+        "auto_highlight_asr": highlight_asr.enabled(),
         "rerun": rerun_job,
         "voice_route": local_asr.route(),
         "voice_compute": voice,

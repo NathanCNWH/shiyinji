@@ -33,6 +33,8 @@ def decorate(db, items, *, dialogue=True):
             h["duration_ms"] = sum(s["end_ms"] - s["start_ms"] for s in h["sources"])
     if dialogue and items:
         _dialogues(db, items)
+        from . import highlight_asr
+        highlight_asr.project(db, items)
 
 
 def included(blocks, h):

@@ -24,6 +24,7 @@ from . import (
     compare,
     devices,
     diary_ext,
+    highlight_asr,
     jobs,
     local_asr,
     member_backfill,
@@ -66,6 +67,7 @@ def application(root=None, worker=True):
                 if not cleaned["initialized"]:
                     logging.getLogger("diary").info("异常初稿清理完成 %s",cleaned)
             member_backfill.initialize(state.store)
+            highlight_asr.initialize(state.store)
             with state.store.db() as db:
                 review.queue_previous_conversations(db)
             for lane in ("voice", "review", "daily"):
@@ -75,6 +77,11 @@ def application(root=None, worker=True):
                     args=(state.store, event, lane),
                     daemon=True,
                 )
+                thread.start()
+                threads.append(thread)
+            if highlight_asr.enabled():
+                thread = threading.Thread(target=highlight_asr.loop,
+                    args=(state.store,event),name="diary-highlight-asr",daemon=True)
                 thread.start()
                 threads.append(thread)
         try:
@@ -156,7 +163,8 @@ def application(root=None, worker=True):
         return JSONResponse(
             {
                 "status": "ok" if ff else "missing_ffmpeg",
-                "version": "0.16.0",
+                "version": "0.17.0",
+                "auto_highlight_asr": highlight_asr.enabled(),
                 "speaker_turns": turns.enabled(),
                 "voice_route": local_asr.route(),
                 "voice_compute": local_asr.status(),
@@ -336,6 +344,7 @@ def application(root=None, worker=True):
 
     # The exact sentence preview takes precedence over the general clip route.
     review.install(app, store)
+    highlight_asr.install(app, store)
 
     @app.get("/api/audio/{cid}/{mode}")
     def serve(
@@ -470,6 +479,7 @@ def application(root=None, worker=True):
             "day": d.isoformat(),
             "today": now().date().isoformat(),
             "days": days,
+            "auto_highlight_asr": highlight_asr.enabled(),
             "asr": local_asr.configured(),
             "voice_route": local_asr.route(),
             "voice_compute": local_asr.status(),

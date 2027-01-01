@@ -8,31 +8,75 @@ const refineAudio = $("#refine-audio");
 const speakerAudio = $("#speaker-audio");
 const speakerPlayback = playback(speakerAudio, "speaker", renderListen);
 const refineButton = $("#confirm-refine");
+const matchingHighlights = new Set();
 let target = null,
   correction = null;
+
+function highlightMode() {
+  if (!data.auto_highlight_asr) return "千问 3.1 自动精转未启用";
+  if (!data.cloud_asr) return "千问 3.1 自动精转待配置百炼密钥";
+  return "千问 3.1 自动精转已启用";
+}
+
+function highlightNotice() {
+  const intro = "整理高光会将转写文字发给已配置的文字模型。";
+  if (!data.auto_highlight_asr)
+    return intro + "自动精转未启用。手动确认复转后，选中的音频会发送给阿里云百炼，按用量计费。";
+  return intro + (data.cloud_asr ? "已启用自动精转。" : "配置百炼密钥后，自动精转才会生效。") +
+    "手动或定时整理后，符合条件的高光音频会自动发送给阿里云百炼，千问 3.1 按用量计费。声纹在日记服务器本地比对。";
+}
 
 function recordingNotice() {
   return (
     "请先征得家人同意。" +
     (data.voice_route==="local"?"日记服务在本机完成降噪和离线初转，模型未配置时保留任务。":data.asr ? "降噪后的语音片段经电脑转发给 Qwen3 语音服务器，日记保留降噪录音和转写结果。" : "降噪后将等待语音转发就绪。") +
-    "整理高光时会将转写文字发给已配置的文字模型。只有手动确认复转时，选中的音频才会发给百炼。"
+    highlightNotice()
   );
+}
+
+function highlightBusy(item) {
+  const r = item.refine;
+  return busy(r?.state) || (r?.state === "done" && r.match_state === "pending");
+}
+
+function highlightStatus(item) {
+  const r = item.refine;
+  if (r?.state === "blocked") return "已保护 · 已停止处理";
+  if (r?.state === "error") return "精转失败 · 保留原稿";
+  if (r?.match_state === "pending") return "精转完成 · 正在本地匹配";
+  if (r?.state === "queued") return "精转排队中";
+  if (busy(r?.state)) return "千问 3.1 精转中";
+  if (r?.state === "done") {
+    if (r.match_state === "error") return "精转完成 · 本地匹配失败";
+    if (r.enhanced) return r.lines?.length ? "千问 3.1 已精转" : "未识别到文字 · 保留原稿";
+    return "已有复转稿";
+  }
+  return "";
 }
 
 function transcriptBusy(day) {
   return (
     day.clips.some((c) => busy(c.refine?.state) || busy(c.speaker_state)) ||
     (day.family === true && day.lines.some((l) => busy(l.refine?.state))) ||
-    day.highlights.some((h) => busy(h.refine?.state))
+    day.highlights.some(highlightBusy)
   );
 }
 
 function showingRefined(item) {
-  return item.refine?.state === "done" && preferredDraft.get(item.id) === "cloud";
+  const r = item.refine;
+  const selected = preferredDraft.get(item.id);
+  return r?.state === "done" && (r.enhanced
+    ? !!r.lines?.length && selected !== "initial"
+    : selected === "cloud" || (selected == null && r.match_state === "error" && !!r.text));
 }
 
 function refineAction(kind, item) {
   const state = item.refine?.state;
+  if (kind === "highlight" && state === "blocked") return "";
+  if (kind === "highlight" && item.refine?.match_state === "pending")
+    return '<span class="task">正在本地匹配讲话人</span>';
+  if (kind === "highlight" && data.auto_highlight_asr && state === "done" && item.refine.match_state === "error")
+    return `<button class="refine" data-rematch-highlight="${text(item.id)}">${icon("people")}仅重试本地声纹匹配</button>`;
   if (state === "done" || (kind === "clip" && !item.done)) return "";
   if (busy(state)) return `<span class="task">${state === "queued" ? "云端排队中" : "云端复转中"}</span>`;
   return `<button class="refine" data-kind="${kind}" data-refine="${item.id}">${icon("cloud")}${
@@ -41,6 +85,10 @@ function refineAction(kind, item) {
 }
 
 function refineError(item) {
+  if (item.refine?.state === "blocked")
+    return `<small class="warn">${text(item.refine.error || "高光来源受保护，已跳过音频上传。")}</small>`;
+  if (item.refine?.state === "done" && item.refine.match_state === "error")
+    return '<small class="warn">本地声纹匹配未完成。已保留精转稿，无需再次上传音频。</small>';
   return item.refine?.state === "error"
     ? `<small class="warn">${text(item.refine.error || "云端转写未完成")} 请核对调用记录后再手动重试。</small>`
     : "";
@@ -48,11 +96,11 @@ function refineError(item) {
 
 function draftControl(kind, item) {
   const name = kind === "highlight" ? "高光初稿" : familyEnabled() ? "正文" : "原稿";
-  if (item.refine?.state !== "done") return "";
+  if (item.refine?.state !== "done" || (item.refine.enhanced && !item.refine.lines?.length)) return "";
   const cloud = showingRefined(item);
   return `<div role="group" class="drafts" aria-label="查看不同转写稿">
     <button data-draft="initial" data-item="${item.id}" aria-pressed="${!cloud}">${name}</button>
-    <button data-draft="cloud" data-item="${item.id}" aria-pressed="${cloud}">复转稿</button>
+    <button data-draft="cloud" data-item="${item.id}" aria-pressed="${cloud}">${item.refine.enhanced ? "精转对话" : "复转稿"}</button>
   </div>`;
 }
 
@@ -100,6 +148,13 @@ function utterance(line) {
     }</button>
   </div>`;
 }
+function highlightRange(item, line) {
+  const { audio_start_ms: start, audio_end_ms: end } = line;
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
+      start < 0 || start >= end || end > (item.duration_ms ?? item.end_ms - item.start_ms)) return null;
+  return [start, end];
+}
+
 function cloudLines(kind, item) {
   const result = item.refine;
   if (!result.lines?.length) return `<div class="quote">${text(result.text || "未识别到文字。")}</div>`;
@@ -108,11 +163,12 @@ function cloudLines(kind, item) {
   const paged = data.paged && kind === "clip";
   const offset = item.cloudOffset || 0, total = result.lines.length, limit = records.lineLimit;
   const rows = paged ? result.lines.slice(offset, offset + limit) : result.lines;
+  const enhanced = kind === "highlight" && result.enhanced;
   return `<div class="refined-lines">${rows
     .map(
       (s, index) =>
-        `<button class="sentence" data-play="${item.id}" data-mode="${mode}" data-line="cloud-${offset + index}">
-      <time>${clock(s.start_ms)}</time><span>${text(s.text)}</span>
+        `<button class="sentence" data-play="${item.id}" data-mode="${mode}" data-line="cloud-${offset + index}" ${enhanced && !highlightRange(item,s) ? "disabled" : ""}>
+      <time>${clock(s.start_ms)}</time><span>${enhanced ? `<b>${text(s.speaker || "待确认")}</b>　` : ""}${text(s.text)}</span>
     </button>`,
     )
     .join("")}</div>` + (paged ? records.pager({ offset, total, limit, has_more: offset + limit < total }, item.id) : "");
@@ -126,6 +182,23 @@ async function transcriptAction(b) {
     $$("[data-draft]")
       .find((el) => el.dataset.item === a.item && el.dataset.draft === a.draft)
       ?.focus({ preventScroll: true });
+  } else if (a.rematchHighlight) {
+    const id = a.rematchHighlight;
+    const item = data.highlights.find((h) => h.id === id);
+    if (!data.auto_highlight_asr || item?.refine?.state !== "done" || item.refine.match_state !== "error" ||
+        matchingHighlights.has(id) || !confirm("使用已有精转稿在本地重新匹配讲话人？不会再次上传音频。")) return;
+    matchingHighlights.add(id);
+    b.disabled = true;
+    try {
+      await api("highlight/" + id + "/rematch", { confirm: true });
+      if (data) {
+        toast("已提交本地声纹匹配。");
+        await load(data.day, { refresh: true });
+      }
+    } finally {
+      matchingHighlights.delete(id);
+      b.disabled = false;
+    }
   } else if (a.refine) {
     const items = a.kind === "clip" ? data.clips : data.highlights;
     const item = items.find((i) => i.id === a.refine);
@@ -133,7 +206,7 @@ async function transcriptAction(b) {
       item &&
       (a.kind === "highlight" || item.done) &&
       !busy(item.refine?.state) &&
-      item.refine?.state !== "done"
+      !["done", "blocked"].includes(item.refine?.state)
     )
       openRefine(a.kind, item);
   } else if (a.speaker) {

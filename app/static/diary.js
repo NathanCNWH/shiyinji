@@ -244,7 +244,7 @@ function highlightCard(h) {
   return `<article class="paper moment" id="moment-${text(h.id)}">
     <div class="bar">
       <div>
-        <small>${clock(h.start_ms)} · ${text(h.category)} · ${dur(h.duration_ms ?? h.end_ms - h.start_ms)}</small>
+        <small>${clock(h.start_ms)} · ${text(h.category)} · ${dur(h.duration_ms ?? h.end_ms - h.start_ms)}${highlightStatus(h) ? " · " + text(highlightStatus(h)) : ""}</small>
         <h3>${text(h.title)}</h3>
       </div>
       <button class="plain ${h.favorite ? "fav" : ""}" aria-label="${h.favorite ? "取消收藏" : "收藏"}" data-fav="${h.id}">${icon("star")}</button>
@@ -287,7 +287,7 @@ function cards() {
         <div>
           <p${s.error ? ' class="warn"' : ""}>${text([count, info].filter(Boolean).join(" · "))}</p>
           ${missing}
-          <small>整理时会将转写文字发给已配置的文字模型，不发送录音。</small>
+          <small>${text(highlightMode())}。 ${text(highlightNotice())}</small>
         </div>
         ${hasLines ? (data.llm ? `<button id="run" ${busy(s.state) ? "disabled" : ""}>${s.state ? "重新整理" : "整理高光"}</button>` : "<button data-config>配置文字模型</button>") : ""}
       </div>`;
@@ -559,7 +559,12 @@ function play(b) {
   const exact = familyEnabled() && s && !cloud;
   let start = 0;
   endAt = null;
-  if (s && !exact) {
+  if (h && cloud && h.refine?.enhanced) {
+    const range = highlightRange(h, s);
+    if (!range) return toast("高光分句时间无效，请回听整条高光。");
+    start = range[0] / 1000;
+    endAt = range[1] / 1000;
+  } else if (s && !exact) {
     start = Math.max(0, (s.start_ms - owner.start_ms) / 1000 - 0.3);
     endAt = (s.end_ms - owner.start_ms) / 1000 + 0.45;
   }
@@ -567,7 +572,9 @@ function play(b) {
   const item = s || owner;
   const label = h ? "高光" : s ? "单句" : mode === "clean" ? "降噪" : "原声";
   $("#now").textContent = h ? h.title : data.recordings.find((r) => r.id === clip.parent).name;
-  $("#now-sub").textContent = `${clock(item.start_ms)} · ${label} · ${playbackTime(item.duration_ms ?? item.end_ms - item.start_ms)}`;
+  const duration = h && cloud && h.refine?.enhanced
+    ? s.audio_end_ms - s.audio_start_ms : item.duration_ms ?? item.end_ms - item.start_ms;
+  $("#now-sub").textContent = `${clock(item.start_ms)} · ${label} · ${playbackTime(duration)}`;
   $("#player").hidden = false;
   mainPlayback.setSource({
     url: exact ? "/api/audio/line/" + s.id : "/api/audio/" + id + "/" + mode,
@@ -588,8 +595,8 @@ async function settings() {
       <small>${data.voice_route==="local"?"降噪和初转在日记服务器本地进行。":"降噪片段经过转发器送到语音服务，断线时保留任务。"}</small>
       <small>日记服务器讲话人匹配${data.speaker_ready ? "已就绪" : "暂不可用"}。${familyEnabled() ? "已登记成员可跨会话匹配，其他声音沿用会话内编号。" : "仅在同一场对话中区分讲话人。"}</small>
     </section>
-    <h3>手动复转 · 千问 3.1</h3>
-    <small>确认后，只有选中的${familyEnabled() ? "单句、" : ""}录音片段或高光会发送给阿里云百炼。</small>
+    <h3>${text(highlightMode())}</h3>
+    <small>${text(highlightNotice())}手动复转${familyEnabled() ? "单句、" : ""}录音片段或高光仍需确认。</small>
     ${field("DASHSCOPE_API_KEY", "北京地域 API Key", "可选，留空不影响初稿转写", true)}
     <h3>每日高光 · 文字分析</h3>
     <small>${text(recapTime())}。转写文字会发给主用模型，失败时再发给备用模型。例如主用 Qwen4、备用 DeepSeek Flash，请按所用服务填写模型 ID。</small>
@@ -701,7 +708,7 @@ document.addEventListener("click", async (ev) => {
     else if (a.removeClip) removals.open("clip", a.removeClip);
     else if (a.restore) await removals.restore(a.restoreKind, a.restore);
     else if (a.editLine && familyEnabled()) sentenceEditor.open(a.editLine);
-    else if (a.refine || a.draft || a.speaker || a.match) await transcriptAction(b);
+    else if (a.refine || a.draft || a.speaker || a.match || a.rematchHighlight) await transcriptAction(b);
     else if (b.id === "reload-day" || "refresh" in a) await load(data.day);
     else if (a.fav) {
       const h = data.highlights.find((h) => h.id === a.fav);
@@ -711,6 +718,7 @@ document.addEventListener("click", async (ev) => {
       await api("retry/" + a.retry, {});
       await load(data.day);
     } else if (b.id === "run") {
+      if (data.auto_highlight_asr && !confirm(highlightNotice() + "继续整理当天高光？")) return;
       await api("day/" + data.day + "/run", {});
       await load(data.day);
     } else if (["next", "prev", "today"].includes(b.id)) {

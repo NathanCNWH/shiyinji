@@ -1,6 +1,6 @@
 services:
   diary:
-    image: shiyinji:0.16.0
+    image: shiyinji:0.17.0
     build:
       context: ..
       dockerfile: Dockerfile
@@ -12,6 +12,8 @@ services:
       DATA_DIR: /data
       DIARY_LOCAL_ASR_ROOT: /opt/asr
       DIARY_SPEAKER_TURNS: "${DIARY_SPEAKER_TURNS:-0}"
+      DIARY_AUTO_HIGHLIGHT_ASR: "${DIARY_AUTO_HIGHLIGHT_ASR:-0}"
+      DIARY_BACKFILL_HIGHLIGHTS: "${DIARY_BACKFILL_HIGHLIGHTS:-0}"
       DIARY_APK: /updates/family-voice-diary.apk
     volumes:
       - ./data:/data

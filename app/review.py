@@ -12,7 +12,7 @@ from typing import Literal
 
 from fastapi import HTTPException, Request
 
-from . import audio, cloud, playback, speakers
+from . import audio, cloud, highlight_asr, playback, speakers
 
 log = logging.getLogger("diary")
 
@@ -221,6 +221,23 @@ def install(app, store):
                     _line_audio(row, path)
                 except cloud.CloudError as exc:
                     raise HTTPException(400, str(exc)) from None
+            if kind == "highlight" and db.execute(
+                "SELECT 1 FROM refinements WHERE kind='highlight' AND target=? AND state=?",
+                (target,highlight_asr.BLOCKED),
+            ).fetchone():
+                raise HTTPException(409, "此高光曾因来源异常被保护，不会自动重新收费。")
+            if kind == "highlight" and highlight_asr.enabled():
+                try:
+                    highlight_asr._bounds(db, highlight_asr._source(db, target))
+                except highlight_asr.Excluded:
+                    raise HTTPException(409, highlight_asr.PROTECTED) from None
+                db.execute(
+                    """INSERT INTO refinements(kind,target,state) VALUES(?,?,'auto_queued')
+                       ON CONFLICT(kind,target) DO UPDATE SET state='auto_queued',error=''
+                       WHERE state='error'""",
+                    (kind, target),
+                )
+                return {"ok": True}
             # Complete, queued or in-flight results are idempotent.
             db.execute(
                 """INSERT INTO refinements(kind,target,state) VALUES(?,?,'queued')
@@ -411,7 +428,9 @@ def decorate(db, clips, highlights, *, summary=False):
                         {"state": r["state"], "error": r["error"]} if r else {}
                     )
                 else:
-                    item["refine"] = _refine_view(r)
+                    item["refine"] = (
+                        highlight_asr.view(r) if kind == "highlight" else None
+                    ) or _refine_view(r)
                 if kind == "highlight":
                     item["has_original"] = item["id"] not in clean
                 else:
@@ -469,6 +488,11 @@ def run_one(store) -> bool:
     try:
         with store.db() as db:
             row, path = _target(store, db, kind, target)
+            if kind == "highlight":
+                item = highlight_asr._source(db, target)
+                if highlight_asr._bounds(db, item) != (0, item["duration_ms"]):
+                    raise highlight_asr.Excluded
+                path = highlight_asr._path(store, item)
         if not path.is_file():
             raise cloud.CloudError("找不到对应音频。")
         key = store.config()["DASHSCOPE_API_KEY"]
@@ -484,6 +508,8 @@ def run_one(store) -> bool:
                 # Cloud-local speaker numbers must never override the session.
                 lines.append({"text": line["text"], "start_ms": start, "end_ms": end})
         state = "done"
+    except highlight_asr.Excluded:
+        state, error = highlight_asr.BLOCKED, highlight_asr.PROTECTED
     except cloud.CloudError as exc:
         error = str(exc)
     except Exception as exc:  # noqa: BLE001 - never leak raw model errors

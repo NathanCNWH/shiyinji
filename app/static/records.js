@@ -224,19 +224,24 @@ const records = (() => {
     return fresh;
   }
 
+  function pendingUpdates() {
+    return data.busy || memberManager.checking() || data.highlights?.some(highlightBusy);
+  }
   function schedule(delay = 2400) {
     clearTimeout(poll);
-    if (data?.paged && (data.busy || memberManager.checking())) poll = setTimeout(check, delay);
+    if (data?.paged && pendingUpdates()) poll = setTimeout(check, delay);
   }
   async function check() {
     const id = seq;
-    if (!data || (!data.busy && !memberManager.checking())) return;
+    if (!data || !pendingUpdates()) return;
     if (document.hidden || data.clips.some((c) => c.loading)) return schedule();
     try {
       const state = await api(apiPath("day/status", { day: data.day }));
       if (id !== seq) return;
       memberManager.progress(state.backfill);
-      if (state.revision !== data.revision || state.busy !== data.busy || state.voice_compute !== data.voice_compute)
+      // The favorites feed can contain work from dates outside day/status.
+      if (state.revision !== data.revision || state.busy !== data.busy || state.voice_compute !== data.voice_compute ||
+          ((tab === "stars" || !state.busy) && data.highlights?.some(highlightBusy)))
         return await load(data.day, { quiet: true });
       schedule();
     } catch {

@@ -1,5 +1,6 @@
 """Synchronous cloud adapters. Only submit the chosen audio or transcript, never disk paths."""
 
+import io
 import json
 import time
 import uuid
@@ -48,7 +49,7 @@ def _oss_url(url: str) -> str:
     return url
 
 
-def _upload(client: httpx.Client, wav: Path, auth: dict) -> str:
+def _upload(client: httpx.Client, wav: Path | bytes, auth: dict) -> str:
     policy = (
         client.get(
             f"{BASE}/uploads",
@@ -69,7 +70,7 @@ def _upload(client: httpx.Client, wav: Path, auth: dict) -> str:
         "x-oss-forbid-overwrite": policy["x_oss_forbid_overwrite"],
         "success_action_status": "200",
     }
-    with wav.open("rb") as stream:
+    with (io.BytesIO(wav) if isinstance(wav, bytes) else wav.open("rb")) as stream:
         client.post(
             _oss_url(policy["upload_host"]),
             data=fields,
@@ -111,12 +112,12 @@ def _sentences(transcripts: list, duration: int) -> list[dict]:
     return sorted(out, key=lambda item: item["start_ms"])
 
 
-def transcribe(wav: Path, key: str) -> list[dict]:
+def transcribe(wav: Path | bytes, key: str) -> list[dict]:
     """Return timestamps relative to the uploaded mono WAV. No access to other recordings."""
     if not key or not key.strip():
         raise CloudError("缺少百炼北京区语音密钥。")
     try:
-        with wave.open(str(wav), "rb") as stream:
+        with wave.open(io.BytesIO(wav) if isinstance(wav, bytes) else str(wav), "rb") as stream:
             if stream.getparams()[:3] != (1, 2, 16000):
                 raise CloudError("转写副本需为 16 kHz、16 位、单声道 WAV。")
             duration = (stream.getnframes() + 15) // 16

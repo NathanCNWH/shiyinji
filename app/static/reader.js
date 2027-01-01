@@ -103,7 +103,8 @@ const reader = (() => {
       }
       const reuse=same && !opts.refresh && data.day===fresh.day &&
         data.highlight_count===fresh.highlight_count && data.daily?.stamp===fresh.daily?.stamp &&
-        data.daily?.state===fresh.daily?.state && !data.highlights.some(h=>busy(h.refine?.state));
+        data.daily?.state===fresh.daily?.state && data.revision===fresh.revision &&
+        !data.highlights.some(highlightBusy);
       const high=reuse?data.highlights:(await records.fetchPage(fresh.day,"cards",{},false)).highlights;
       Object.assign(fresh,{position,filters,query:filters.q,highlights:high||[]});
     } else {
@@ -355,12 +356,15 @@ const reader = (() => {
       $(".bottomBtn").disabled=!data.total;
       const miss=data.recordings.filter(r=>r.state==="error"||r.state==="waiting");
       if(miss.length)note(`${choice(miss.length+" 段录音待处理 · 查看","go","files")}`);
-    }else if(tab==="cards"){
+    }else if(tabs){
       const state=data.daily||{}, failed=data.failed_recordings||[];
-      if(failed.length || !["ready","empty",undefined].includes(state.state)) {
-        note(`${text(state.error||dailyState[state.state])} · 已有 ${chosen().length} 条高光
+      const notes=[text(highlightMode())+(data.auto_highlight_asr && data.cloud_asr
+        ?" · 入选高光的音频会发送给百炼，按用量计费":"")];
+      if(tab==="cards" && (failed.length || !["ready","empty",undefined].includes(state.state))) {
+        notes.push(`${text(state.error||dailyState[state.state])} · 已有 ${chosen().length} 条高光
           ${failed.map(r=>`<button data-retry="${text(r.id)}">重试 ${clock(r.start_ms)}</button>`).join("")}`);
       }
+      note(notes.join("<br>"));
     }
   }
   function note(html){
@@ -424,19 +428,42 @@ const reader = (() => {
       ${file.speaker_error?`<small class="warn">${text(file.speaker_error)}</small>`:""}
       <div class="reader-options-row">${choice("查看本段记录","clip",cid)}${removals.clipButton(file)}</div>`,"file");
   }
+  function storyLines(h){
+    if(!h.refine?.enhanced)return h.dialogue||[];
+    return showingRefined(h)?h.refine.lines:(h.original_dialogue||[]);
+  }
+  function storyDialogue(h){
+    const lines=storyLines(h);
+    const timed=h.refine?.enhanced && showingRefined(h);
+    const toggle=h.refine?.enhanced?draftControl("highlight",h):"";
+    if(!lines.length)return toggle+`<div class="original-quote">${text(h.quote)}</div>`;
+    return toggle+lines.map((l,i)=>{
+      const name=l.speaker||"待确认";
+      const who=`<b style="color:${nameColor(name)}" title="${text(l.member_role || name)}">${text(name)}</b>`;
+      if(!timed)return `<p data-spoken="${i}">${who}<span>${text(l.text)}</span></p>`;
+      const when=clock(l.start_ms);
+      const source=Number.isSafeInteger(l.id)&&l.id>0?ib("right","查看对应原话","source",l.id,"turn-source"):"";
+      return `<div class="spoken-turn" data-spoken="${i}">
+        <button class="turn-play" data-play="${text(h.id)}" data-mode="highlight" data-line="cloud-${i}"
+          aria-label="回听 ${when} ${text(name)}，${text(l.text)}" ${highlightRange(h,l)?"":"disabled"}>
+          <span class="turn-who">${who}<time>${when}</time></span><span class="turn-words">${text(l.text)}</span>
+        </button>${source}</div>`;
+    }).join("");
+  }
   function storyMarkup(h,index){
     const id=text(h.id), opened=expanded.has(id);
     const duration=h.duration_ms??h.end_ms-h.start_ms, active=h.active!==0&&h.active!==false;
     const peaks=h.peaks||[];
     const wave=peaks.map(p=>`<i style="height:${Math.max(3,Math.round(27*Math.min(1,Number(p)||0)))}px"></i>`).join("");
-    const dialog=h.dialogue?.length?h.dialogue.map(l=>`<p data-spoken="${l.id}"><b style="color:${nameColor(l.speaker||"待确认")}">${text(l.speaker||"待确认")}</b><span>${text(l.text)}</span></p>`).join(""):`<div class="original-quote">${text(h.quote)}</div>`;
+    const status=highlightStatus(h);
     return `<article class="story ${!index?"heroquote":""}" id="moment-${id}" data-story="${id}">
       <div class="when">${tab==="stars"&&!favoriteDay?text(h.day)+" · ":""}${stamp(h.start_ms)}　·　${text(h.category)}
        <span class="grow"></span>${ib("more","高光详情与复转","storyMenu",id)}${ib("star",h.favorite?"取消收藏":"收藏","favorite",id,h.favorite?"gold":"",!!h.favorite)}
        ${active?ib("trash","从高光移除","removeStory",id,"deleteStory"):""}</div>
       <h2><button class="synopsis" aria-controls="dialogue-${id}" aria-expanded="${opened}" ${cmd("preview",id)}>${text(h.title||h.reason)}${ico("down")}</button></h2>
+      ${status?`<small class="turn-state${h.refine.state==="error"||h.refine.match_state==="error"?" warn":""}">${text(status)}</small>`:""}
       <div id="dialogue-${id}" class="dialogue-preview" ${opened?"":"hidden"}>
-        ${dialog}
+        ${storyDialogue(h)}
       </div>
       <div class="playline">
         <button class="roundplay" data-play="${id}" data-mode="highlight" aria-label="播放高光">${ico("play")}</button>
@@ -455,6 +482,7 @@ const reader = (() => {
     openPanel("高光详情",`<strong>${text(h.title)}</strong>
       <small>${text(h.day)} · ${clock(h.start_ms)} · ${text(h.category)} · ${playbackTime(h.duration_ms??h.end_ms-h.start_ms)}</small>
       <p>${text(h.reason)}</p><div class="reader-options-row">${links}</div>
+      ${highlightStatus(h)?`<small>${text(highlightStatus(h))}</small>`:""}
       ${draftControl("highlight",h)}${showingRefined(h)?cloudLines("highlight",h):`<div class="quote">${text(h.quote)}</div>`}
       ${refineAction("highlight",h)}${refineError(h)}`,"story");
     panel.dataset.item=h.id;
@@ -601,6 +629,11 @@ const reader = (() => {
     $("#connection").textContent=`${data.voice_route==="local"?(data.asr?"离线转写已就绪":"等待离线转写模型"):!data.asr?"语音转发待配置":data.voice_compute==="waiting"?"等待语音转发恢复":"语音转发已配置"} · 文字分析${data.llm?"已配置":"待配置"} · 云端复转${data.cloud_asr?"已配置":"待配置"}`;
     navigation();
     drawHeader();
+    if(panel.open&&panel.dataset.kind==="story"){
+      const item=getStory(panel.dataset.item),position=panel.scrollTop;
+      if(item){storyMenu(item);panel.scrollTop=position;}
+      else panel.close();
+    }
     readingDay=data.day;
     companion();
     if(tab==="clips"){
@@ -652,11 +685,18 @@ const reader = (() => {
         elapsed+=x.end_ms-x.start_ms;
         return {...x,position:start};
       });
-      const lines=new Map((item.dialogue||[]).map(l=>[l.id,l]));
+      const lines=storyLines(item);
+      const timed=item.refine?.enhanced&&showingRefined(item);
+      const position=player.currentTime*1000;
       for(const p of node.querySelectorAll("[data-spoken]")){
-        const l=lines.get(Number(p.dataset.spoken));
+        const l=lines[Number(p.dataset.spoken)];
+        if(timed){
+          const span=l&&highlightRange(item,l);
+          p.classList.toggle("sounding",!!span&&position>=span[0]&&position<span[1]&&mainPlayback.active());
+          continue;
+        }
         const src=parts.find(x=>x.clip===l?.clip);
-        const wall=src?src.start_ms+player.currentTime*1000-src.position:0;
+        const wall=src?src.start_ms+position-src.position:0;
         p.classList.toggle("sounding",!!l&&wall>=l.start_ms&&wall<l.end_ms&&mainPlayback.active());
       }
     }else if(playing.line){
@@ -775,7 +815,7 @@ const reader = (() => {
         return;
       }
       case "arrange":
-        if(!confirm("将当天有效转写文字交给已配置的文字模型整理高光？不会发送录音，收藏会保留。"))return;
+        if(!confirm(highlightNotice()+"收藏会保留。继续整理当天高光？"))return;
         await api("day/"+data.day+"/run",{});
         return load(data.day,{refresh:true});
       case "preview":{
@@ -849,13 +889,21 @@ const reader = (() => {
     if(a.sentences&&panel.open&&panel.dataset.kind==="file"){
       e.stopPropagation();fileMenu(a.sentences,Number(a.offset));return;
     }
-    if(a.draft&&panel.open&&panel.dataset.kind==="story"){
-      e.stopPropagation();preferredDraft.set(a.item,a.draft);storyMenu(getStory(a.item));return;
+    if(a.draft&&getStory(a.item)){
+      e.stopPropagation();
+      preferredDraft.set(a.item,a.draft);
+      const item=getStory(a.item),preview=document.getElementById("dialogue-"+a.item);
+      if(preview)preview.innerHTML=storyDialogue(item);
+      const inMenu=panel.open&&panel.dataset.kind==="story";
+      if(inMenu)storyMenu(item);
+      (inMenu?options:preview)?.querySelector?.('[data-draft][aria-pressed="true"]')?.focus({preventScroll:true});
+      syncPlayer();
+      return;
     }
     if(panel.open&&!button.hasAttribute("data-close"))panel.close();
     if(a.play){
       syncAll(false);
-      if(button.matches(".words,.roundplay")){
+      if(button.matches(".words,.roundplay,.turn-play")){
         e.stopPropagation();
         listen(a.play,a.mode,a.line);
       }else $("#workspace").classList.remove("inline-audio");

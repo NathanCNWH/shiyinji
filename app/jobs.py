@@ -12,6 +12,7 @@ from . import (
     audio,
     cloud,
     diary_ext,
+    highlight_asr,
     highlights,
     local_asr,
     member_backfill,
@@ -452,6 +453,8 @@ def render_day(store, day):
                 (lo, min(hi, until)),
             ).fetchone()
         )
+        if outcome in ("ready", "empty"):
+            highlight_asr.enqueue(db, day)
         return _finish_window(db, day, state, hashes, outcome, backlog)
 
 
